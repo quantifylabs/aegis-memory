@@ -583,12 +583,16 @@ class MemoryRepository:
         user_id: str | None = None,
         task_embedding: list[float] | None = None,
         max_memories: int = 20,
+        requested_scope: str | None = None,
     ) -> list[tuple[Memory, float | None]]:
         """
         Get memories for agent handoff.
 
         If task_embedding provided, rank by relevance.
         Otherwise, return most recent.
+
+        ``requested_scope`` is the caller's principal-trust ceiling (``read_scope_restriction``):
+        a NULL scope means agent-private, so restricted principals never match those rows.
         """
         conditions = [
             Memory.project_id == project_id,
@@ -602,6 +606,9 @@ class MemoryRepository:
 
         if user_id is not None:
             conditions.append(Memory.user_id == user_id)
+
+        if requested_scope is not None:
+            conditions.append(Memory.scope == requested_scope)
 
         if task_embedding is not None:
             # Rank by semantic similarity to task
@@ -729,12 +736,16 @@ class MemoryRepository:
         threshold: float = 0.1,
         batch_size: int = 500,
         dry_run: bool = False,
+        agent_id: str | None = None,
     ) -> int:
         """
         Soft-deprecate active memories whose relevance_score falls below threshold.
 
         Uses existing is_deprecated / deprecated_at columns — no new schema needed.
         Relevance is computed in Python on fetched batches (chunked approach).
+
+        ``agent_id`` restricts the sweep to one agent's rows — set for bound keys, which act
+        as their agent only. None sweeps the whole project (unbound/application keys).
 
         Returns count of memories archived (or that would be archived for dry_run).
         """
@@ -744,6 +755,9 @@ class MemoryRepository:
             Memory.namespace == namespace,
             not_(Memory.is_deprecated),
         ]
+
+        if agent_id is not None:
+            conditions.append(Memory.agent_id == agent_id)
 
         stmt = (
             select(Memory)

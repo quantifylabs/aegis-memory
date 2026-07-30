@@ -435,6 +435,45 @@ class TestRouteWiring:
             "these routers write to memory without the full gate set: " + "; ".join(offenders)
         )
 
+    def test_every_router_that_touches_the_repository_authorizes_an_identity(self):
+        """The read-side generalization of the ace_delta bug.
+
+        The write sweep above keys on ``MemoryRepository.add`` and so covered only writers.
+        ``handoffs.py`` — a pure read sink — inherited nothing from the authorization pass:
+        it took ``source_agent_id`` from the request body with no auth context and returned
+        that agent's memories, private ones included, as ``key_facts`` to any project key.
+        ``decay.py`` was the state-change analogue (project-wide archive with no agent authz).
+
+        So enumerate every router that touches ``MemoryRepository`` at all — read, write, or
+        sweep — and require it to resolve an authorized identity via a ``memory_authz`` helper
+        or sit behind the admin gate. Source-derived, not hand-maintained, so a new router
+        fails here on the day it is added.
+        """
+        import inspect
+        import pkgutil
+        import importlib
+        from api import routers as routers_pkg
+
+        gates = (
+            "effective_agent_id(", "authorize_read(", "authorize_write(",
+            "authorize_delete(", "read_scope_restriction(", "require_admin",
+        )
+        offenders = []
+        for mod_info in pkgutil.iter_modules(routers_pkg.__path__):
+            mod = importlib.import_module(f"api.routers.{mod_info.name}")
+            try:
+                src = inspect.getsource(mod)
+            except OSError:
+                continue
+            if "MemoryRepository." not in src:
+                continue
+            if not any(gate in src for gate in gates):
+                offenders.append(f"{mod_info.name}.py")
+        assert not offenders, (
+            "these routers reach MemoryRepository without resolving an authorized identity: "
+            + "; ".join(offenders)
+        )
+
     def test_authz_helpers_are_actually_called_by_the_routers(self):
         """Guards against the exact original failure: implemented, exported, never invoked."""
         import inspect
@@ -598,3 +637,153 @@ class TestHttpLayerBypass:
         assert canary.get("requesting_agent_id") == "agent-1", (
             "omitting agent_id left the ACL identity unset, widening the query beyond the key"
         )
+
+
+class TestHandoffHttpBypass:
+    """``POST /memories/handoff`` attempted the way an attacker would.
+
+    This route was missed by the first authorization pass because the source-derived sweep
+    keyed on ``MemoryRepository.add`` — a handoff writes nothing. Pre-fix, it took
+    ``source_agent_id`` from the request body with no auth context, and the repository applied
+    no scope filter, so any project key received another agent's memories — agent-private ones
+    included — as ``key_facts`` in one call.
+    """
+
+    @staticmethod
+    def _client(monkeypatch, bound_agent_id: str | None, canary: dict):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from api.dependencies.auth import AuthContext, check_rate_limit, get_auth_context
+        from api.dependencies.database import get_db
+        from api.routers import handoffs
+        from memory_repository import MemoryRepository
+
+        app = FastAPI()
+        # Same prefix as production (api/app.py:133) so the path under test is the real one.
+        app.include_router(handoffs.router, prefix="/memories")
+
+        async def _fake_db():
+            yield None
+
+        app.dependency_overrides[get_auth_context] = lambda: AuthContext(
+            project_id="proj-1", trust_level="internal", bound_agent_id=bound_agent_id
+        )
+        app.dependency_overrides[check_rate_limit] = lambda: "proj-1"
+        app.dependency_overrides[get_db] = _fake_db
+
+        async def _canary(*args, **kwargs):
+            canary["called"] = True
+            canary["source_agent_id"] = kwargs.get("source_agent_id")
+            return []
+
+        monkeypatch.setattr(
+            MemoryRepository, "get_agent_memories_for_handoff", staticmethod(_canary)
+        )
+        return TestClient(app, raise_server_exceptions=False)
+
+    def test_bound_key_cannot_pull_another_agents_baton(self, monkeypatch):
+        """The exfiltration path: agent-2's key names agent-1 as the handoff source.
+
+        Against the pre-fix code this returned 200 with agent-1's private memories in
+        key_facts.
+        """
+        canary: dict = {}
+        client = self._client(monkeypatch, "agent-2", canary)
+
+        resp = client.post("/memories/handoff", json={
+            "source_agent_id": "agent-1", "target_agent_id": "agent-2",
+        })
+
+        assert resp.status_code == 403, (
+            f"expected 403 for a handoff pull naming another agent, got {resp.status_code}. "
+            f"A handoff is a push by the source, never a pull by an arbitrary key."
+        )
+        assert not canary.get("called"), (
+            "authorization ran after the read: the memories were already fetched by the time "
+            "the request was denied"
+        )
+
+    def test_source_agent_may_hand_off_its_own_memories(self, monkeypatch):
+        """Positive control, and pins the identity handed to the repository to the key's."""
+        canary: dict = {}
+        client = self._client(monkeypatch, "agent-1", canary)
+
+        resp = client.post("/memories/handoff", json={
+            "source_agent_id": "agent-1", "target_agent_id": "agent-2",
+        })
+
+        assert resp.status_code == 200, f"a legitimate self-handoff was blocked: {resp.text}"
+        assert canary.get("source_agent_id") == "agent-1"
+
+    def test_unbound_key_may_orchestrate_handoffs(self, monkeypatch):
+        """Documented posture: an unbound project key represents the whole application."""
+        canary: dict = {}
+        client = self._client(monkeypatch, None, canary)
+
+        resp = client.post("/memories/handoff", json={
+            "source_agent_id": "agent-1", "target_agent_id": "agent-2",
+        })
+
+        assert resp.status_code == 200
+        assert canary.get("source_agent_id") == "agent-1"
+
+
+class TestDecayArchiveScoping:
+    """``POST /memories/decay/archive`` — a bound key's sweep must not touch other agents' rows.
+
+    The state-change analogue of the handoff read gap: pre-fix the route archived project-wide
+    with no agent authorization, so a key bound to one agent could soft-deprecate every other
+    agent's memories.
+    """
+
+    @staticmethod
+    def _client(monkeypatch, bound_agent_id: str | None, canary: dict):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from api.dependencies.auth import AuthContext, check_rate_limit, get_auth_context
+        from api.dependencies.database import get_db
+        from api.routers import decay
+        from memory_repository import MemoryRepository
+
+        app = FastAPI()
+        app.include_router(decay.router, prefix="/memories/decay")
+
+        async def _fake_db():
+            yield None
+
+        app.dependency_overrides[get_auth_context] = lambda: AuthContext(
+            project_id="proj-1", trust_level="internal", bound_agent_id=bound_agent_id
+        )
+        app.dependency_overrides[check_rate_limit] = lambda: "proj-1"
+        app.dependency_overrides[get_db] = _fake_db
+
+        async def _canary(*args, **kwargs):
+            canary["called"] = True
+            canary["agent_id"] = kwargs.get("agent_id")
+            return 0
+
+        monkeypatch.setattr(MemoryRepository, "archive_stale", staticmethod(_canary))
+        return TestClient(app, raise_server_exceptions=False)
+
+    def test_bound_key_sweep_is_confined_to_its_agent(self, monkeypatch):
+        canary: dict = {}
+        client = self._client(monkeypatch, "agent-1", canary)
+
+        resp = client.post("/memories/decay/archive", json={})
+
+        assert resp.status_code == 200
+        assert canary.get("agent_id") == "agent-1", (
+            "a bound key's archive sweep ran project-wide instead of being confined to its agent"
+        )
+
+    def test_unbound_key_sweep_covers_the_project(self, monkeypatch):
+        canary: dict = {}
+        client = self._client(monkeypatch, None, canary)
+
+        resp = client.post("/memories/decay/archive", json={})
+
+        assert resp.status_code == 200
+        assert canary.get("called")
+        assert canary.get("agent_id") is None

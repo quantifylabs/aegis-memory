@@ -7,12 +7,13 @@ Endpoints:
 """
 
 from fastapi import APIRouter, Depends
+from memory_authz import effective_agent_id
 from memory_repository import MemoryRepository
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from temporal_decay import DEFAULT_HALF_LIFE, HALF_LIVES
 
-from api.dependencies.auth import check_rate_limit
+from api.dependencies.auth import AuthContext, check_rate_limit, get_auth_context
 from api.dependencies.database import get_db
 
 router = APIRouter()
@@ -69,6 +70,7 @@ async def get_decay_config(project_id: str = Depends(check_rate_limit)):
 async def archive_stale_memories(
     body: ArchiveRequest,
     project_id: str = Depends(check_rate_limit),
+    auth: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -77,13 +79,18 @@ async def archive_stale_memories(
     Uses the existing is_deprecated / deprecated_at soft-delete columns.
     Set dry_run=True to preview how many memories would be archived without
     actually modifying any rows.
+
+    A bound key acts as its agent only, so its sweep is confined to that agent's
+    memories; an unbound key represents the application and sweeps the project.
     """
+    acting_agent_id = effective_agent_id(auth, None)
     archived = await MemoryRepository.archive_stale(
         db,
         project_id=project_id,
         namespace=body.namespace,
         threshold=body.threshold,
         dry_run=body.dry_run,
+        agent_id=acting_agent_id,
     )
     return ArchiveResponse(
         archived=archived,
