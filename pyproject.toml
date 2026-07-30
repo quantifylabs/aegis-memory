@@ -52,7 +52,8 @@ dependencies = [
     "pyyaml>=6.0.2",
     "textual>=0.50.0",
     "pydantic>=2.10.0",
-    "mcp>=1.6.0",
+    # <2.0: mcp 2.0.0 removes mcp.server.fastmcp, which aegis_memory/mcp_server.py is built on.
+    "mcp>=1.6.0,<2.0",
     # Transitive security floors (OpenSSF Scorecard / OSV) — pulled in transitively
     # (idna<-httpx, pygments<-rich); loose upstream bounds otherwise let known-vulnerable
     # versions resolve. Pinned to the first patched release of each advisory.
