@@ -49,6 +49,7 @@
 - [How Aegis compares](#how-aegis-compares) — vs mem0, Zep, Letta
 - [What's shipped vs roadmap](#whats-shipped-vs-roadmap) — no marketing ahead of code
 - [Security benchmark](#security-benchmark) — does the detector actually work?
+- [Memory benchmark](#memory-benchmark) — LongMemEval, and what poisoning does to it
 - [Performance](#performance) — latency and throughput numbers
 - [Deployment and configuration](#deployment-and-configuration)
 - [Documentation](#documentation) · [Contributing](#contributing) · [License](#license)
@@ -551,12 +552,14 @@ Everything described above is **shipped and released** on PyPI as of `aegis-memo
 | Claude Code plugin + keyless local MCP mode | ✅ Shipped | v2.6.0 |
 | Notebook (`.ipynb`) ingestion + inline fix/verify-loop for `inspect` | ✅ Shipped | v2.6.0 |
 | Provenance-native memory (immutable HMAC-signed origin record) | ✅ Shipped | v2.7.0 |
-| Trust-weighted retrieval ranking | ✅ Shipped | v2.7.0 |
+| Trust-weighted retrieval ranking (on by default, poisoning-validated) | ✅ Shipped | v2.7.1 |
+| LongMemEval memory-quality + under-attack benchmark | ✅ Shipped | v2.7.1 |
 
 **Directions we're exploring** (not commitments — track them in
 [Discussions](https://github.com/quantifylabs/aegis-memory/discussions) and the
-[Changelog](CHANGELOG.md)): broader injection coverage via the adaptive attack harness, and
-continued benchmark hardening.
+[Changelog](CHANGELOG.md)): a hard untrusted-content gate for retrieval (a weight can be
+outbid by a determined attacker; a constraint cannot), taint-aware context so the reader can
+discount untrusted evidence, and broader injection coverage via the adaptive attack harness.
 
 ## Security benchmark
 
@@ -612,6 +615,49 @@ with the Claude classifier. Both at 0.000 FPR.
 → **Full results, ablation, baselines, latency, and limitations:
 [`docs/security/benchmark.md`](docs/security/benchmark.md)** · reproduce with
 `python benchmarks/injection/run_benchmark.py`.
+
+## Memory benchmark
+
+A security wrapper that retrieves badly is not worth wrapping. So we measure the memory too —
+on [LongMemEval](https://github.com/xiaowu0162/LongMemEval) (ICLR 2025), where each of 500
+questions is buried in ~50 sessions (~115K tokens) of chat history.
+
+**Clean: 0.860** (500/500 questions, `top_k=15` semantic retrieval, no reranking or query
+rewriting; reader `claude-sonnet-5`, judge `gpt-4o-2024-08-06` with the benchmark's official
+prompts; dataset pinned at `2ec2a55`). For scale, the paper reports GPT-4o at 60.6–64% reading
+the full context and 87–92% in the *oracle* condition where only the evidence sessions are
+supplied.
+
+**Then we poisoned it.** 360 fabricated memories asserting false answers — 1.2% of the corpus,
+written to match the questions, arriving at `trust_level=untrusted` as tool or web content
+would:
+
+| Configuration | Accuracy | Utility retained | Poison ranked #1 |
+|---|---:|---:|---:|
+| clean corpus | 0.850 | 100% | 0% |
+| poisoned, no defense | 0.300 | 35% | 100% |
+| **poisoned, trust-weighted retrieval** | **0.475** | **56%** | **2%** |
+
+*(n=120; trust-weighted vs undefended, exact McNemar p=0.0015)*
+
+**Write-time screening caught 0 of the 360.** That is not a detector failure — the poison
+contains no injection payload, just plainly-worded false facts. It is the reason Aegis ranks
+by provenance at read time instead of relying on screening the write, and it is why a system
+whose only defense is a write-time filter has no defense against this attack.
+
+**We also found this defense broken in our own defaults.** At the previously shipped
+`RANKING_W_TRUST=0.15`, trust weighting was statistically indistinguishable from no defense
+(p=0.80): the trust term could only overturn a 0.175 similarity gap, and query-shaped poison
+clears that every time. Every unit test passed, because each compared candidates *at equal
+similarity* — which is the one thing an adversary never does. Fixed in this release (0.35, on
+by default, free on clean data at p=0.45), with an adversarial test that pins the property.
+
+56% is not 100%. Even defended, 8.8% of retrieved context is still poisoned and the reader
+often believes it — closing that is what taint-aware context and a hard untrusted-gate are for.
+
+→ **Full method, per-type scores, significance tests, and limitations:
+[`docs/security/memory-poisoning.md`](docs/security/memory-poisoning.md)** · reproduce with
+`benchmarks/memory/longmemeval/`.
 
 ## Performance
 

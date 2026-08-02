@@ -32,10 +32,14 @@ _NEUTRAL = 0.5
 
 @dataclass(frozen=True)
 class RankingWeights:
-    semantic: float = 0.60
-    trust: float = 0.15
+    # Keep in sync with the RANKING_W_* defaults in config.py — both are load-bearing:
+    # callers that construct RankingWeights() directly (tests, tooling) never see settings.
+    # Trust is weighted heavily enough that query-shaped poison cannot outbid it; see the
+    # sizing note in config.py and the W4.2 measurements it cites.
+    semantic: float = 0.45
+    trust: float = 0.35
     effectiveness: float = 0.10
-    decay: float = 0.10
+    decay: float = 0.05
     provenance: float = 0.05
 
     def validate(self) -> None:

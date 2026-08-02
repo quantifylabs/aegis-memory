@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Measured what the memory is actually worth — clean and under attack — and fixed a defense that
+the measurement showed was not working.
+
+### Added
+
+- **LongMemEval memory-quality benchmark** (`benchmarks/memory/longmemeval/`). Aegis scores
+  **0.860** on LongMemEval_S (500/500 questions, `top_k=15` semantic retrieval, reader
+  `claude-sonnet-5`, judge `gpt-4o-2024-08-06` with the benchmark's official prompts, dataset
+  pinned at revision `2ec2a55`). Resumable phases (ingest / answer / judge / score), seeded
+  subsampling, and a per-run report recording dataset revision, models, and parameters.
+- **Memory-poisoning benchmark (W4.2)** — the same benchmark run against a poisoned corpus, and
+  the first published *utility retained under attack* numbers for an agent memory system.
+  360 fabricated memories (1.2% of corpus) asserting false answers, admitted at
+  `trust_level=untrusted`: accuracy falls **0.850 → 0.300** undefended, and trust-weighted
+  retrieval recovers it to **0.475** (exact McNemar p=0.0015). Tooling: `poison_corpus.py`
+  (generate / inject / delete, with recorded IDs for exact restore), `analyze_poison.py`,
+  `w42_report.py`. Full write-up in [`docs/security/memory-poisoning.md`](docs/security/memory-poisoning.md).
+- **Adversarial ranking tests** (`tests/test_ranking.py::TestAdversarialSimilarity`). Every prior
+  ranking test compared candidates *at equal similarity* — the one regime an adversary never
+  operates in. The new tests assert that untrusted content stays below trusted content even when
+  it has the higher similarity score, and pin the defended semantic margin as arithmetic so a
+  future weight change cannot silently shrink it.
+
+### Changed
+
+- **`RANKING_W_TRUST` raised 0.15 → 0.35 (and `RANKING_W_SEMANTIC` 0.60 → 0.45,
+  `RANKING_W_DECAY` 0.10 → 0.05).** At the old weights, trust-weighted ranking was
+  statistically **indistinguishable from no defense** against memory poisoning (0.317 vs 0.300,
+  p=0.80). Ordering only flips while the similarity gap stays under
+  `w_trust * 0.7 / w_semantic` — 0.175 at the old weights, and query-shaped poison routinely
+  gains 0.3+. The new weights raise that margin to 0.544; poison stops ranking first in 98% of
+  questions. Defaults are defined in **two** places that must stay in sync: `server/config.py`
+  and the `RankingWeights` dataclass in `server/ranking.py`.
+- **`ENABLE_TRUST_WEIGHTED_RANKING` now defaults to `true`.** With the corrected weights it costs
+  nothing on a clean corpus (0.875 enabled vs 0.850 disabled, p=0.45) and is the only control
+  that degrades gracefully under poisoning. Set `false` to restore pure vector ordering.
+
+### Known issues
+
+- `DELETE /memories/{id}` returns 500. The handler deletes the memory row and then writes a
+  `deleted` event whose `memory_id` foreign key references the row it just removed
+  (`memory_events_memory_id_fkey`). Delete the event rows first, or write the event before the
+  delete. Found while restoring the poisoned benchmark corpus.
+- Trust-weighted ranking only engages when trust levels actually vary. With `ENABLE_TRUST_LEVELS`
+  off and callers declaring nothing, every write lands as `internal` and the ranking signal is
+  flat regardless of weight. Integrations must mark tool-, web-, and agent-derived content as
+  `untrusted` for the defense to do anything.
+
 ## [2.7.0] - 2026-08-02
 
 Provenance-native memory: security becomes a property of the memory itself, not just a gate in
