@@ -7,7 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-08-02
+
+Provenance-native memory: security becomes a property of the memory itself, not just a gate in
+front of it. Signed on write **and verified on read**, every memory carries an immutable origin
+record, and the same trust signals that keep retrieval safe also make it better. Also ships the
+authorization hardening that had been sitting unreleased since v2.6.1.
+
+### Added
+
+- **Provenance as a first-class, HMAC-signed record (W2a).** New `memory_provenance` table (1:1
+  with each memory, migration 0011) captures the origin channel and kind (the C1–C4 mapping), the
+  producing agent and API key, the source run/interaction/trajectory, the derivation depth, the
+  taint set (trust label + the detections that fired), and the full content-security verdict plus a
+  `policy_version` that admitted it. Written once through one choke point (`MemoryRepository.add`)
+  and never mutated — promotions are recorded as events (`SCOPE_CHANGED` / `TRUST_CHANGED` /
+  `PROMOTED` / `DEDUPLICATED`). New `GET /memories/{id}/provenance` returns the record, its HMAC
+  verification status, and promotion history; `policy_version` is surfaced by `GET /security/config`.
+- **Verify integrity on read (W2b).** Signing on write is now matched by verification on read:
+  every retrieval path (`query`, `hybrid_query`, `GET /memories/{id}`, handoff, typed
+  timeline/entity, the ACE playbook, and the context bundle) recomputes the HMAC. `INTEGRITY_READ_MODE`
+  (`off` / `warn` / `drop`, default **`drop`**) excludes a tamper-detected row before it reaches a
+  prompt and emits an `INTEGRITY_FAILED` event (on a dedicated write session, so it is committed
+  even on the replica-safe read routes). Unsigned/legacy rows are kept until
+  `INTEGRITY_REQUIRE_SIGNED=true`, so `drop` is safe to run before the backfill.
+- **Trust-weighted retrieval ranking (W2c).** With `ENABLE_TRUST_WEIGHTED_RANKING=true`, retrieval
+  fuses vector similarity with content trust, effectiveness votes, temporal decay, and provenance
+  depth (`RANKING_W_*`, validated to sum to 1.0) instead of ordering by distance alone — closing the
+  ACE loop so a helpful vote actually raises a memory next time, with the same signal ranking a
+  low-trust or poisoned write down. Off by default; unproven signals use neutral priors so the
+  un-voted corpus is never buried. `relevance_score` now reflects the fused score.
+- **v2 integrity hash + backfill.** The signature now covers `scope` and `trust_level` (v1 covered
+  only content, so a direct DB scope-flip verified clean), is delimited and domain-separated, and is
+  stored with a `v2:` prefix; `verify_integrity` still accepts v1 for legacy rows. `add_batch` now
+  signs (it never did), consolidation re-signs the merged keeper, and PATCH re-signs on a trust
+  relabel. `scripts/backfill_integrity.py` upgrades unsigned/v1 rows (idempotent, `--dry-run`,
+  `--project-id`). Migration 0010 widens `integrity_hash`.
+
 ### Security
+
+- **The ACE routes were an unguarded surface.** The W1 sweeps keyed on `MemoryRepository`, so the
+  entire `ACERepository` path was invisible: `POST /memories/ace/reflection` wrote unscanned,
+  unsigned memories straight into `global` scope with a body-supplied `agent_id`, and
+  `/ace/playbook`, `/ace/playbook/agent`, `/ace/vote`, `/ace/curate`, `/ace/consolidate` had the
+  same class of hole (spoofed identity / unauthorized reads / an unauthenticated vote-poisoning
+  channel). All now run the full gate set. The authorization sweeps are re-keyed on memory
+  creation/access (covering `ACERepository`), and a new test pins the files allowed to construct
+  `Memory(...)` directly, so this recurrence fails CI on the day it is reintroduced.
+- **Injection rejected at global scope (W3.2).** `CONTENT_POLICY_INJECTION_GLOBAL_SCOPE` (default
+  `reject`) escalates a flagged injection to a hard reject for writes entering `global` scope —
+  readable by every agent in the project — even when the base injection policy only flags.
+- **Consolidation cannot launder tampering.** `consolidate_pair` verifies both inputs and refuses a
+  mismatched pair, so a database-tampered keeper can no longer be re-signed into a valid HMAC.
+- **Fixed** a latent crash: `POST /memories/ace/playbook` omitted a required argument when logging
+  its query event and would 500 on every call.
+
+### From the previously-unreleased authorization work (W1)
 
 - **`POST /memories/ace/delta` was an unguarded write path.** The first authorization pass covered
   `memories.py` and `typed_memory.py`; this route was missed. Its `add` branch wrote `op.content`

@@ -533,13 +533,13 @@ Pick **Aegis Memory** when most of these are true:
 
 ## What's shipped vs roadmap
 
-Everything described above is **shipped and released** on PyPI as of `aegis-memory` v2.6.0
-(2026-06-25). No feature in this README is aspirational.
+Everything described above is **shipped and released** on PyPI as of `aegis-memory` v2.7.0
+(2026-08-02). No feature in this README is aspirational.
 
 | Capability | Status | Since |
 |---|---|---|
 | 4-stage content security pipeline | ✅ Shipped | core |
-| HMAC-SHA256 integrity verification | ✅ Shipped | core |
+| HMAC-SHA256 integrity, signed on write + verified on read | ✅ Shipped | v2.7.0 |
 | 4-tier trust hierarchy + scope ACLs | ✅ Shipped | core |
 | Multi-agent coordination + cross-agent query | ✅ Shipped | core |
 | ACE loop (vote / reflection / playbook / curation) | ✅ Shipped | core |
@@ -550,6 +550,8 @@ Everything described above is **shipped and released** on PyPI as of `aegis-memo
 | Sigstore-signed releases | ✅ Shipped | v2.5.2 |
 | Claude Code plugin + keyless local MCP mode | ✅ Shipped | v2.6.0 |
 | Notebook (`.ipynb`) ingestion + inline fix/verify-loop for `inspect` | ✅ Shipped | v2.6.0 |
+| Provenance-native memory (immutable HMAC-signed origin record) | ✅ Shipped | v2.7.0 |
+| Trust-weighted retrieval ranking | ✅ Shipped | v2.7.0 |
 
 **Directions we're exploring** (not commitments — track them in
 [Discussions](https://github.com/quantifylabs/aegis-memory/discussions) and the
