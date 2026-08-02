@@ -230,7 +230,7 @@ class Memory(Base):
     access_count = Column(Integer, nullable=False, default=0)
 
     # Content Security (v2.0.0): Integrity and policy enforcement
-    integrity_hash = Column(String(64), nullable=True)          # HMAC-SHA256 tamper detection
+    integrity_hash = Column(String(80), nullable=True)          # HMAC-SHA256 tamper detection ("v2:" + 64 hex)
     content_flags = Column(JSON, nullable=False, default=list)   # ["pii_detected", "injection_flagged", ...]
     trust_level = Column(String(16), nullable=False, default="internal")  # TrustLevel enum value
 

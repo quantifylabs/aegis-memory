@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from temporal_decay import compute_relevance_score
 from config import get_settings
 from content_security import ContentSecurityScanner, InjectionClassifier
-from integrity import compute_integrity_hash
+from integrity import compute_integrity_hash_v2
 from trust_levels import VALID_TRUST_LEVELS, resolve_trust_level
 
 router = APIRouter()
@@ -262,10 +262,10 @@ async def add_memory(body: MemoryCreate, project_id: str = Depends(check_rate_li
                 enforce_principal_trust=_settings.enable_trust_levels,
             )
 
-            # Compute integrity hash
+            # Compute integrity hash (v2 covers scope + trust_level, not just content)
             integrity_hash = None
             if _settings.enable_integrity_check:
-                integrity_hash = compute_integrity_hash(content_to_store, acting_agent_id, project_id, _settings.get_integrity_key())
+                integrity_hash = compute_integrity_hash_v2(content=content_to_store, agent_id=acting_agent_id, project_id=project_id, scope=resolved_scope.value, trust_level=resolved_trust, signing_key=_settings.get_integrity_key())
 
             mem = await MemoryRepository.add(db, project_id=project_id, content=content_to_store, embedding=embedding, user_id=body.user_id, agent_id=acting_agent_id, namespace=body.namespace, metadata=body.metadata, ttl_seconds=body.ttl_seconds, scope=resolved_scope.value, shared_with_agents=body.shared_with_agents, derived_from_agents=body.derived_from_agents, coordination_metadata=body.coordination_metadata, integrity_hash=integrity_hash, content_flags=verdict.flags, trust_level=resolved_trust)
             record_memory_stored_scope(resolved_scope.value)
@@ -320,7 +320,12 @@ async def add_memory_batch(body: MemoryCreateBatch, project_id: str = Depends(ch
             content_trust_level=resolved_trust,
             enforce_principal_trust=_settings.enable_trust_levels,
         )
-        to_insert.append({"project_id": project_id, "content": content_to_store, "embedding": embeddings[i], "user_id": item.user_id, "agent_id": acting_agent_id, "namespace": item.namespace, "metadata": item.metadata, "ttl_seconds": item.ttl_seconds, "scope": resolved_scope.value, "shared_with_agents": item.shared_with_agents, "derived_from_agents": item.derived_from_agents, "coordination_metadata": item.coordination_metadata, "content_flags": verdict.flags, "trust_level": resolved_trust})
+        # Sign each item: batch inserts were the one write path that never computed a hash,
+        # so every batch-added memory was unsigned (and would drop out under verify-on-read).
+        batch_integrity_hash = None
+        if _settings.enable_integrity_check:
+            batch_integrity_hash = compute_integrity_hash_v2(content=content_to_store, agent_id=acting_agent_id, project_id=project_id, scope=resolved_scope.value, trust_level=resolved_trust, signing_key=_settings.get_integrity_key())
+        to_insert.append({"project_id": project_id, "content": content_to_store, "embedding": embeddings[i], "user_id": item.user_id, "agent_id": acting_agent_id, "namespace": item.namespace, "metadata": item.metadata, "ttl_seconds": item.ttl_seconds, "scope": resolved_scope.value, "shared_with_agents": item.shared_with_agents, "derived_from_agents": item.derived_from_agents, "coordination_metadata": item.coordination_metadata, "integrity_hash": batch_integrity_hash, "content_flags": verdict.flags, "trust_level": resolved_trust})
         results.append(None)
     if to_insert:
         memories = await MemoryRepository.add_batch(db, to_insert)
@@ -553,9 +558,21 @@ async def update_memory(memory_id: str, body: MemoryUpdate, project_id: str = De
                     update_kwargs["content"] = content_to_store
                     update_kwargs["embedding"] = await embed_service.embed_single(content_to_store, db)
                     update_kwargs["content_flags"] = verdict.flags
-                    if _settings.enable_integrity_check:
-                        update_kwargs["integrity_hash"] = compute_integrity_hash(content_to_store, mem.agent_id, project_id, _settings.get_integrity_key())
                     changed.append("content")
+
+            # Re-sign whenever any HMAC-covered field changed. v2 covers content AND
+            # trust_level, so a trust relabel invalidates the old hash exactly as a content
+            # edit does -- recompute from the resulting state (scope is not patchable, so it
+            # is unchanged; agent_id likewise).
+            if _settings.enable_integrity_check and ("content" in update_kwargs or "trust_level" in update_kwargs):
+                update_kwargs["integrity_hash"] = compute_integrity_hash_v2(
+                    content=update_kwargs.get("content", mem.content),
+                    agent_id=mem.agent_id,
+                    project_id=project_id,
+                    scope=mem.scope or "agent-private",
+                    trust_level=update_kwargs.get("trust_level", mem.trust_level),
+                    signing_key=_settings.get_integrity_key(),
+                )
 
             if not update_kwargs:
                 # Nothing to change — return current state unmodified.

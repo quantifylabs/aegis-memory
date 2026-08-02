@@ -16,7 +16,7 @@ from content_security import ContentSecurityScanner
 from embedding_service import get_embedding_service
 from event_repository import EventRepository
 from fastapi import APIRouter, Depends, HTTPException
-from integrity import compute_integrity_hash
+from integrity import compute_integrity_hash_v2
 from memory_authz import authorize_write, effective_agent_id, read_scope_restriction
 from models import MemoryEventType, MemoryScope, MemoryType
 from observability import OperationNames, record_operation, track_latency
@@ -118,7 +118,7 @@ async def create_reflection(body: ReflectionCreate, project_id: str = Depends(ch
 
     integrity_hash = None
     if _settings.enable_integrity_check:
-        integrity_hash = compute_integrity_hash(content_to_store, acting_agent_id, project_id, _settings.get_integrity_key())
+        integrity_hash = compute_integrity_hash_v2(content=content_to_store, agent_id=acting_agent_id, project_id=project_id, scope=resolved_scope.value, trust_level=resolved_trust, signing_key=_settings.get_integrity_key())
 
     mem = await ACERepository.create_reflection(db, project_id=project_id, content=content_to_store, embedding=embedding, agent_id=acting_agent_id, user_id=body.user_id, namespace=body.namespace, scope=resolved_scope.value, metadata=metadata, source_trajectory_id=body.source_trajectory_id, error_pattern=body.error_pattern, trust_level=resolved_trust, content_flags=verdict.flags, integrity_hash=integrity_hash)
     return ReflectionResponse(id=mem.id, memory_type=mem.memory_type, scope=mem.scope, effectiveness_score=mem.get_effectiveness_score())

@@ -25,7 +25,7 @@ from memory_authz import authorize_write, effective_agent_id
 from api.dependencies.database import get_db, get_read_db
 from config import get_settings
 from content_security import ContentSecurityScanner
-from integrity import compute_integrity_hash
+from integrity import compute_integrity_hash_v2
 from fastapi import HTTPException
 from trust_levels import VALID_TRUST_LEVELS, resolve_trust_level
 
@@ -254,11 +254,13 @@ async def _create_typed_memory(
         agent_id=agent_id, metadata=metadata or {},
     )
 
-    # Compute integrity hash
+    # Compute integrity hash (v2 covers scope + trust_level)
     integrity_hash = None
     if _settings.enable_integrity_check:
-        integrity_hash = compute_integrity_hash(
-            content_to_store, agent_id, project_id, _settings.get_integrity_key()
+        integrity_hash = compute_integrity_hash_v2(
+            content=content_to_store, agent_id=agent_id, project_id=project_id,
+            scope=resolved_scope.value, trust_level=trust_level,
+            signing_key=_settings.get_integrity_key(),
         )
 
     mem = await MemoryRepository.add(

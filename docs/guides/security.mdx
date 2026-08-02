@@ -89,9 +89,32 @@ Every new memory is signed with HMAC-SHA256 at storage time.
 
 ### How It Works
 
-Canonical message format: `{project_id}:{agent_id}:{content}`
+Memories are signed with the **v2** hash format, stored with a `v2:` prefix. The signed message
+is domain-separated and delimited with the ASCII unit separator (`\x1f`):
+
+```
+aegis-mem-v2 ␟ {project_id} ␟ {agent_id} ␟ {scope} ␟ {trust_level} ␟ {content}
+```
+
+Covering `scope` and `trust_level` (not just content) means a direct database edit that flips a
+memory from `agent-private` to `global`, or relabels its trust, now breaks the hash — the v1 format
+(`{project_id}:{agent_id}:{content}`) could not detect those. The delimiter prevents one field's
+contents from masquerading as the next, and the `aegis-mem-v2` domain prefix keeps a memory MAC
+from being replayed as any other Aegis MAC.
 
 The HMAC is computed using `AEGIS_INTEGRITY_KEY` (falls back to `AEGIS_API_KEY`).
+
+**Legacy rows.** Memories written before v2 (and Context Hub prompts/skills/subagents) carry the
+bare-hex v1 hash; `verify_integrity` recognizes both formats, so nothing breaks during migration.
+Upgrade existing rows to v2 with the backfill script — required before turning on
+`INTEGRITY_REQUIRE_SIGNED` (see the verify-on-read guide):
+
+```bash
+python scripts/backfill_integrity.py --dry-run   # report counts
+python scripts/backfill_integrity.py             # sign unsigned rows, upgrade v1 -> v2
+```
+
+The script is idempotent and batched; `--project-id` scopes it to one project.
 
 ### Verification
 

@@ -15,7 +15,7 @@ from content_security import ContentSecurityScanner
 from embedding_service import get_embedding_service
 from event_repository import EventRepository
 from fastapi import APIRouter, Depends, HTTPException
-from integrity import compute_integrity_hash
+from integrity import compute_integrity_hash_v2
 from memory_authz import authorize_delete, authorize_write, effective_agent_id
 from memory_repository import MemoryRepository
 from models import MemoryEventType, MemoryScope, MemoryType
@@ -120,7 +120,7 @@ async def apply_delta(
                 embedding = await embed_service.embed_single(content_to_store, db)
                 integrity_hash = None
                 if _settings.enable_integrity_check:
-                    integrity_hash = compute_integrity_hash(content_to_store, acting_agent_id, project_id, _settings.get_integrity_key())
+                    integrity_hash = compute_integrity_hash_v2(content=content_to_store, agent_id=acting_agent_id, project_id=project_id, scope=resolved_scope.value, trust_level=resolved_trust, signing_key=_settings.get_integrity_key())
                 mem = await MemoryRepository.add(db, project_id=project_id, content=content_to_store, embedding=embedding, user_id=op.user_id, agent_id=acting_agent_id, namespace=op.namespace, metadata=op.metadata, ttl_seconds=op.ttl_seconds, scope=resolved_scope.value, memory_type=op.memory_type, integrity_hash=integrity_hash, content_flags=verdict.flags, trust_level=resolved_trust)
                 await EventRepository.create_event(db, memory_id=mem.id, project_id=project_id, namespace=mem.namespace, agent_id=mem.agent_id, event_type=MemoryEventType.CREATED.value, event_payload={"source": "delta_add", "memory_type": mem.memory_type})
                 results.append(DeltaResultItem(operation="add", success=True, memory_id=mem.id))

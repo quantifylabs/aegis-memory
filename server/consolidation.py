@@ -20,7 +20,9 @@ from typing import Protocol
 from sqlalchemy import and_, not_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from config import get_settings
 from event_repository import EventRepository
+from integrity import sign_memory
 from models import Memory, MemoryEventType
 
 
@@ -131,6 +133,13 @@ class SemanticConsolidator:
             consolidated_from.append(loser.id)
             keeper_meta["consolidated_from"] = consolidated_from
             keeper.metadata_json = keeper_meta
+
+            # The keeper's content just changed, so its stored HMAC is now stale. Re-sign it,
+            # or verify-on-read (and POST /security/verify) would flag a legitimately
+            # consolidated memory as tampered.
+            settings = get_settings()
+            if settings.enable_integrity_check:
+                keeper.integrity_hash = sign_memory(keeper, settings.get_integrity_key())
 
             loser.is_deprecated = True
             loser.deprecated_at = datetime.now(timezone.utc)
