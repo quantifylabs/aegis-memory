@@ -269,12 +269,19 @@ class ACERepository:
         metadata: dict[str, Any] | None = None,
         source_trajectory_id: str | None = None,
         error_pattern: str | None = None,
+        trust_level: str = "internal",
+        content_flags: list[str] | None = None,
+        integrity_hash: str | None = None,
     ) -> Memory:
         """
         Create a reflection memory.
 
         Reflections are insights extracted from agent trajectories
         that help future tasks avoid mistakes.
+
+        The caller (the router) is responsible for screening the content and resolving
+        ``trust_level`` / ``integrity_hash`` first — this constructor persists whatever
+        provenance it is handed, same contract as ``MemoryRepository.add``.
         """
         now = datetime.now(timezone.utc)
 
@@ -292,6 +299,9 @@ class ACERepository:
             metadata_json=metadata or {},
             source_trajectory_id=source_trajectory_id,
             error_pattern=error_pattern,
+            trust_level=trust_level,
+            content_flags=content_flags or [],
+            integrity_hash=integrity_hash,
             created_at=now,
             updated_at=now,
         )
@@ -325,6 +335,7 @@ class ACERepository:
         include_types: list[str],
         top_k: int = 20,
         min_effectiveness: float = -1.0,
+        scope_filter: str | None = None,
     ) -> list[tuple[Memory, float]]:
         """
         Query playbook for relevant strategies and reflections.
@@ -335,7 +346,9 @@ class ACERepository:
         - Effectiveness score (helpful - harmful votes)
         - Not deprecated
 
-        Ranked by semantic similarity.
+        Ranked by semantic similarity. ``scope_filter`` is the principal-trust restriction
+        (``read_scope_restriction``): when set, only that scope is returned, on top of the
+        agent-identity ACL.
         """
         # Build access control filter using normalized join table
         shared_subquery = (
@@ -349,21 +362,23 @@ class ACERepository:
             Memory.id.in_(shared_subquery),
         )
 
+        conditions = [
+            Memory.project_id == project_id,
+            Memory.namespace == namespace,
+            Memory.memory_type.in_(include_types),
+            not_(Memory.is_deprecated),
+            access_filter,
+        ]
+        if scope_filter:
+            conditions.append(Memory.scope == scope_filter)
+
         # Build base query with filters
         query = (
             select(
                 Memory,
                 (1 - Memory.embedding.cosine_distance(query_embedding)).label("score")
             )
-            .where(
-                and_(
-                    Memory.project_id == project_id,
-                    Memory.namespace == namespace,
-                    Memory.memory_type.in_(include_types),
-                    not_(Memory.is_deprecated),
-                    access_filter,
-                )
-            )
+            .where(and_(*conditions))
             .order_by(Memory.embedding.cosine_distance(query_embedding))
             .limit(top_k * 2)  # Over-fetch for post-filtering
         )
@@ -882,12 +897,14 @@ class ACERepository:
         task_type: str | None = None,
         top_k: int = 20,
         min_effectiveness: float = -1.0,
+        scope_filter: str | None = None,
     ) -> list[tuple[Memory, float]]:
         """
         Query playbook filtered by agent_id + optional task_type.
 
         Boosts entries validated by successful runs by sorting with
-        linked run count + effectiveness.
+        linked run count + effectiveness. ``scope_filter`` is the principal-trust
+        restriction (``read_scope_restriction``): when set, only that scope is returned.
         """
         # Build access control filter
         shared_subquery = (
@@ -920,6 +937,9 @@ class ACERepository:
                 Memory.agent_id.is_(None),
             )
         )
+
+        if scope_filter:
+            conditions.append(Memory.scope == scope_filter)
 
         query = (
             select(

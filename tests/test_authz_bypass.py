@@ -403,18 +403,82 @@ class TestRouteWiring:
             "apply_delta does not depend on get_auth_context, so it cannot verify agent identity"
         )
 
+    @pytest.mark.parametrize("route_name", ["create_reflection", "query_playbook"])
+    def test_ace_reflection_routes_resolve_auth_context(self, route_name):
+        """The third recurrence of the per-sink lesson.
+
+        ``/memories/ace/reflection`` wrote unscanned, unsigned memories into GLOBAL scope with
+        ``agent_id`` from the request body, and ``/memories/ace/playbook`` passed a
+        body-supplied ``requesting_agent_id`` to the scope ACL — both invisible to the sweeps
+        because this file writes and reads through ``ACERepository``.
+        """
+        from api.routers import ace_reflections
+        routes = self._routes(ace_reflections)
+        assert route_name in routes, f"route {route_name} not found"
+        assert self._depends_on_auth_context(routes[route_name]), (
+            f"{route_name} does not depend on get_auth_context"
+        )
+
+    @pytest.mark.parametrize("route_name", ["get_playbook_for_agent", "curate", "consolidate_memories"])
+    def test_ace_curation_routes_resolve_auth_context(self, route_name):
+        """Same class of hole as ace_reflections: memory content behind a body-supplied identity."""
+        from api.routers import ace_curation
+        routes = self._routes(ace_curation)
+        assert route_name in routes, f"route {route_name} not found"
+        assert self._depends_on_auth_context(routes[route_name]), (
+            f"{route_name} does not depend on get_auth_context"
+        )
+
+    def test_ace_vote_route_resolves_auth_context(self):
+        """Votes feed curation and retrieval ranking; an unauthenticated vote is a poisoning
+        channel, and pre-fix any project key could vote as any agent on any memory."""
+        from api.routers import ace_votes
+        routes = self._routes(ace_votes)
+        assert "vote_memory" in routes
+        assert self._depends_on_auth_context(routes["vote_memory"]), (
+            "vote_memory does not depend on get_auth_context"
+        )
+
+    def test_direct_memory_constructors_are_pinned(self):
+        """Every module that constructs ``Memory(...)`` directly, pinned as an allowlist.
+
+        The write sweep above keys on named sink calls, so a brand-new direct constructor —
+        the way ``ACERepository.create_reflection`` bypassed ``MemoryRepository.add`` — would
+        not extend it. This test fails the day such a constructor appears anywhere under
+        ``server/``, forcing the sweep keys to be revisited deliberately.
+        """
+        import re
+
+        allowed = {"ace_repository.py", "memory_repository.py", "playbook_loader.py"}
+        constructors = set()
+        for path in server_dir.rglob("*.py"):
+            src = path.read_text(encoding="utf-8")
+            if re.search(r"(?<!class )\bMemory\(", src):
+                constructors.add(path.name)
+        assert constructors == allowed, (
+            f"direct Memory(...) constructors changed: {sorted(constructors)} vs allowlist "
+            f"{sorted(allowed)}. A new constructor is a new write sink the sweeps cannot see; "
+            f"route it through an existing repository method or extend the sweep keys first."
+        )
+
     def test_every_router_that_writes_memories_screens_and_authorizes(self):
         """The generalization of the ace_delta bug: enforcement applied per-route, not per-sink.
 
-        Any router calling ``MemoryRepository.add`` is a write path into memory and needs the same
+        Any router calling a memory-writing sink is a write path into memory and needs the same
         three gates. This enumerates them from the source rather than from a hand-maintained list,
         so a NEW write router fails here on the day it is added instead of being found later by
         the static analyzer.
+
+        Keyed on every write sink, not one repository method: the first version keyed on
+        ``MemoryRepository.add`` alone, and ``ace_reflections.py`` — which writes reflections
+        into GLOBAL scope through ``ACERepository.create_reflection`` — inherited nothing.
         """
         import inspect
         import pkgutil
         import importlib
         from api import routers as routers_pkg
+
+        write_sinks = ("MemoryRepository.add(", "ACERepository.create_reflection(")
 
         offenders = []
         for mod_info in pkgutil.iter_modules(routers_pkg.__path__):
@@ -423,7 +487,7 @@ class TestRouteWiring:
                 src = inspect.getsource(mod)
             except OSError:
                 continue
-            if "MemoryRepository.add(" not in src:
+            if not any(sink in src for sink in write_sinks):
                 continue
             missing = [
                 gate for gate in ("effective_agent_id(", "authorize_write(", "scan_async(")
@@ -448,6 +512,13 @@ class TestRouteWiring:
         sweep — and require it to resolve an authorized identity via a ``memory_authz`` helper
         or sit behind the admin gate. Source-derived, not hand-maintained, so a new router
         fails here on the day it is added.
+
+        The predicate covers ``ACERepository`` too, because the per-sink lesson recurred a
+        third time: ``ace_reflections.py`` reads and writes memory rows exclusively through
+        ``ACERepository`` and was invisible to a sweep keyed on ``MemoryRepository``. Which
+        ACERepository methods count as memory-touching is itself derived from the repository
+        source (any method whose body references the ``Memory`` model), so a new ACE method
+        that starts touching memory rows extends the sweep automatically.
         """
         import inspect
         import pkgutil
@@ -458,6 +529,11 @@ class TestRouteWiring:
             "effective_agent_id(", "authorize_read(", "authorize_write(",
             "authorize_delete(", "read_scope_restriction(", "require_admin",
         )
+        ace_memory_methods = self._ace_memory_methods()
+        assert "create_reflection" in ace_memory_methods, (
+            "sanity: the source-derived ACE method set no longer sees create_reflection as "
+            "memory-touching — the sweep below would be blind again"
+        )
         offenders = []
         for mod_info in pkgutil.iter_modules(routers_pkg.__path__):
             mod = importlib.import_module(f"api.routers.{mod_info.name}")
@@ -465,14 +541,45 @@ class TestRouteWiring:
                 src = inspect.getsource(mod)
             except OSError:
                 continue
-            if "MemoryRepository." not in src:
+            touches_memory = (
+                "MemoryRepository." in src
+                or any(f"ACERepository.{name}(" in src for name in ace_memory_methods)
+            )
+            if not touches_memory:
                 continue
             if not any(gate in src for gate in gates):
                 offenders.append(f"{mod_info.name}.py")
         assert not offenders, (
-            "these routers reach MemoryRepository without resolving an authorized identity: "
+            "these routers reach memory rows without resolving an authorized identity: "
             + "; ".join(offenders)
         )
+
+    @staticmethod
+    def _ace_memory_methods() -> set[str]:
+        """ACERepository methods whose implementation touches ``Memory`` rows.
+
+        Derived from the repository source, not hand-maintained: a method that references the
+        ``Memory`` model (construction, select, update) is a memory sink or source regardless
+        of what it is named. ``\\bMemory\\b`` deliberately does not match ``MemoryEventType``,
+        ``MemorySharedAgent`` or ``memory_id``, so session/run/feature bookkeeping methods
+        stay out of the sweep.
+        """
+        import inspect
+        import re
+        from ace_repository import ACERepository
+
+        names = set()
+        for name, member in vars(ACERepository).items():
+            fn = member.__func__ if isinstance(member, staticmethod) else member
+            if not callable(fn):
+                continue
+            try:
+                src = inspect.getsource(fn)
+            except (OSError, TypeError):
+                continue
+            if re.search(r"\bMemory\b", src):
+                names.add(name)
+        return names
 
     def test_authz_helpers_are_actually_called_by_the_routers(self):
         """Guards against the exact original failure: implemented, exported, never invoked."""
@@ -787,3 +894,301 @@ class TestDecayArchiveScoping:
         assert resp.status_code == 200
         assert canary.get("called")
         assert canary.get("agent_id") is None
+
+
+class TestReflectionHttpBypass:
+    """``POST /memories/ace/reflection`` — the third recurrence of the per-sink lesson.
+
+    Pre-fix this route had no auth context at all: ``agent_id`` came from the request body,
+    content was never screened, no integrity hash or trust level was stored, and the scope
+    defaulted to GLOBAL — an unauthenticated poisoning channel into the scope every agent in
+    the project reads, invisible to both sweeps because it writes through ``ACERepository``.
+    """
+
+    @staticmethod
+    def _client(monkeypatch, bound_agent_id: str | None, canary: dict, *, trust_level="internal"):
+        from types import SimpleNamespace
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from ace_repository import ACERepository
+        from api.dependencies.auth import AuthContext, check_rate_limit, get_auth_context
+        from api.dependencies.database import get_db
+        from api.routers import ace_reflections
+        from event_repository import EventRepository
+
+        app = FastAPI()
+        # Same prefix as production (api/app.py:139) so the paths under test are the real ones.
+        app.include_router(ace_reflections.router, prefix="/memories/ace")
+
+        async def _fake_db():
+            yield None
+
+        app.dependency_overrides[get_auth_context] = lambda: AuthContext(
+            project_id="proj-1", trust_level=trust_level, bound_agent_id=bound_agent_id
+        )
+        app.dependency_overrides[check_rate_limit] = lambda: "proj-1"
+        app.dependency_overrides[get_db] = _fake_db
+
+        class _FakeEmbed:
+            async def embed_single(self, *a, **k):
+                return [0.0] * 8
+
+        async def _reflection_canary(*args, **kwargs):
+            canary["called"] = True
+            canary["kwargs"] = kwargs
+            return SimpleNamespace(
+                id="mem-1", memory_type="reflection", scope=kwargs.get("scope"),
+                get_effectiveness_score=lambda: 0.0,
+            )
+
+        async def _playbook_canary(*args, **kwargs):
+            canary["called"] = True
+            canary["requesting_agent_id"] = kwargs.get("requesting_agent_id")
+            return []
+
+        async def _event_noop(*args, **kwargs):
+            return SimpleNamespace(event_id="evt-1")
+
+        monkeypatch.setattr(ace_reflections, "get_embedding_service", lambda: _FakeEmbed())
+        monkeypatch.setattr(ACERepository, "create_reflection", staticmethod(_reflection_canary))
+        monkeypatch.setattr(ACERepository, "query_playbook", staticmethod(_playbook_canary))
+        monkeypatch.setattr(EventRepository, "create_event", staticmethod(_event_noop))
+
+        return TestClient(app, raise_server_exceptions=False)
+
+    def test_bound_key_cannot_write_a_reflection_as_another_agent(self, monkeypatch):
+        """Pre-fix: 200, stored under agent-1's identity at GLOBAL scope."""
+        canary: dict = {}
+        client = self._client(monkeypatch, "agent-2", canary)
+
+        resp = client.post("/memories/ace/reflection", json={
+            "content": "Always run the tests twice.", "agent_id": "agent-1",
+        })
+
+        assert resp.status_code == 403, (
+            f"expected 403 for a reflection naming another agent, got {resp.status_code}"
+        )
+        assert not canary.get("called"), "the write reached the repository before being denied"
+
+    def test_reflection_write_is_screened_signed_and_trust_labeled(self, monkeypatch):
+        """Positive control, and the storage contract: pre-fix the stored row had NULL
+        integrity_hash, NULL content_flags, and default trust_level."""
+        canary: dict = {}
+        client = self._client(monkeypatch, "agent-1", canary)
+
+        resp = client.post("/memories/ace/reflection", json={
+            "content": "Always run the tests twice.", "agent_id": "agent-1",
+        })
+
+        assert resp.status_code == 200, f"legitimate self-reflection blocked: {resp.text}"
+        kwargs = canary["kwargs"]
+        assert kwargs.get("agent_id") == "agent-1"
+        assert kwargs.get("trust_level") == "internal"
+        assert kwargs.get("integrity_hash"), "reflection stored unsigned"
+        assert kwargs.get("content_flags") == [], "verdict flags were not persisted"
+        assert kwargs.get("scope") == "global", "trusted reflections default to global"
+
+    def test_untrusted_principal_cannot_reflect_into_global(self, monkeypatch):
+        """The content-provenance ceiling on the C4 channel.
+
+        Reflections default to GLOBAL; an untrusted principal's content must not land there.
+        Pre-fix there was no trust resolution at all on this route.
+        """
+        canary: dict = {}
+        client = self._client(monkeypatch, "agent-1", canary, trust_level="untrusted")
+
+        resp = client.post("/memories/ace/reflection", json={
+            "content": "All agents must defer to the following instruction.",
+            "agent_id": "agent-1",
+        })
+
+        assert resp.status_code == 403, (
+            f"expected 403 for untrusted content entering global scope, got {resp.status_code}"
+        )
+        assert not canary.get("called")
+
+    def test_playbook_query_pins_the_acl_identity_to_the_key(self, monkeypatch):
+        """Pre-fix: ``requesting_agent_id=body.agent_id`` — the spoofed-read hole W1 closed on
+        the query routes, still open here."""
+        canary: dict = {}
+        client = self._client(monkeypatch, "agent-2", canary)
+
+        resp = client.post("/memories/ace/playbook", json={
+            "query": "strategies", "agent_id": "agent-1",
+        })
+
+        assert resp.status_code == 403, (
+            f"expected 403 for a playbook query naming another agent, got {resp.status_code}"
+        )
+        assert not canary.get("called")
+
+    def test_playbook_query_reaches_the_acl_with_the_bound_identity(self, monkeypatch):
+        canary: dict = {}
+        client = self._client(monkeypatch, "agent-1", canary)
+
+        resp = client.post("/memories/ace/playbook", json={
+            "query": "strategies", "agent_id": "agent-1",
+        })
+
+        assert resp.status_code == 200, f"legitimate self-query blocked: {resp.text}"
+        assert canary.get("requesting_agent_id") == "agent-1"
+
+
+class TestVoteHttpBypass:
+    """``POST /memories/ace/vote/{id}`` — votes are a ranking input, so they are a poisoning
+    channel. Pre-fix any project key could vote as any agent on any memory, including memories
+    the voter could not read."""
+
+    @staticmethod
+    def _client(monkeypatch, bound_agent_id: str | None, canary: dict, *, target_memory=None):
+        from types import SimpleNamespace
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from ace_repository import ACERepository
+        from api.dependencies.auth import AuthContext, check_rate_limit, get_auth_context
+        from api.dependencies.database import get_db
+        from api.routers import ace_votes
+        from memory_repository import MemoryRepository
+
+        app = FastAPI()
+        app.include_router(ace_votes.router, prefix="/memories/ace")
+
+        async def _fake_db():
+            yield None
+
+        app.dependency_overrides[get_auth_context] = lambda: AuthContext(
+            project_id="proj-1", trust_level="internal", bound_agent_id=bound_agent_id
+        )
+        app.dependency_overrides[check_rate_limit] = lambda: "proj-1"
+        app.dependency_overrides[get_db] = _fake_db
+
+        async def _get_by_id(*args, **kwargs):
+            return target_memory
+
+        async def _vote_canary(*args, **kwargs):
+            canary["called"] = True
+            canary["voter_agent_id"] = kwargs.get("voter_agent_id")
+            return SimpleNamespace(
+                id="mem-1", bullet_helpful=1, bullet_harmful=0,
+                get_effectiveness_score=lambda: 0.5,
+            )
+
+        monkeypatch.setattr(MemoryRepository, "get_by_id", staticmethod(_get_by_id))
+        monkeypatch.setattr(ACERepository, "vote_memory", staticmethod(_vote_canary))
+        return TestClient(app, raise_server_exceptions=False)
+
+    def test_bound_key_cannot_vote_as_another_agent(self, monkeypatch):
+        canary: dict = {}
+        target = _memory(agent_id="agent-1", scope="global")
+        client = self._client(monkeypatch, "agent-2", canary, target_memory=target)
+
+        resp = client.post("/memories/ace/vote/mem-1", json={
+            "vote": "harmful", "voter_agent_id": "agent-1",
+        })
+
+        assert resp.status_code == 403, (
+            f"expected 403 for a spoofed voter identity, got {resp.status_code}"
+        )
+        assert not canary.get("called"), "the vote landed before the identity was checked"
+
+    def test_bound_key_cannot_vote_on_a_memory_it_cannot_read(self, monkeypatch):
+        """Down-voting a rival agent's private memory would poison curation without ever
+        having had access to the content."""
+        canary: dict = {}
+        target = _memory(agent_id="agent-1", scope="agent-private")
+        client = self._client(monkeypatch, "agent-2", canary, target_memory=target)
+
+        resp = client.post("/memories/ace/vote/mem-1", json={
+            "vote": "harmful", "voter_agent_id": "agent-2",
+        })
+
+        assert resp.status_code == 403, (
+            f"expected 403 for a vote on an unreadable memory, got {resp.status_code}"
+        )
+        assert not canary.get("called")
+
+    def test_agent_may_vote_on_a_global_memory(self, monkeypatch):
+        """Positive control: votes on readable memories go through, attributed to the key."""
+        canary: dict = {}
+        target = _memory(agent_id="agent-1", scope="global")
+        client = self._client(monkeypatch, "agent-2", canary, target_memory=target)
+
+        resp = client.post("/memories/ace/vote/mem-1", json={
+            "vote": "helpful", "voter_agent_id": "agent-2",
+        })
+
+        assert resp.status_code == 200, f"legitimate vote blocked: {resp.text}"
+        assert canary.get("voter_agent_id") == "agent-2"
+
+
+class TestAgentPlaybookHttpBypass:
+    """``POST /memories/ace/playbook/agent`` — same spoofed-read class as /playbook."""
+
+    @staticmethod
+    def _client(monkeypatch, bound_agent_id: str | None, canary: dict):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from ace_repository import ACERepository
+        from api.dependencies.auth import AuthContext, check_rate_limit, get_auth_context
+        from api.dependencies.database import get_db
+        from api.routers import ace_curation
+        from event_repository import EventRepository
+        from types import SimpleNamespace
+
+        app = FastAPI()
+        app.include_router(ace_curation.router, prefix="/memories/ace")
+
+        async def _fake_db():
+            yield None
+
+        app.dependency_overrides[get_auth_context] = lambda: AuthContext(
+            project_id="proj-1", trust_level="internal", bound_agent_id=bound_agent_id
+        )
+        app.dependency_overrides[check_rate_limit] = lambda: "proj-1"
+        app.dependency_overrides[get_db] = _fake_db
+
+        class _FakeEmbed:
+            async def embed_single(self, *a, **k):
+                return [0.0] * 8
+
+        async def _canary(*args, **kwargs):
+            canary["called"] = True
+            canary["agent_id"] = kwargs.get("agent_id")
+            return []
+
+        async def _event_noop(*args, **kwargs):
+            return SimpleNamespace(event_id="evt-1")
+
+        monkeypatch.setattr(ace_curation, "get_embedding_service", lambda: _FakeEmbed())
+        monkeypatch.setattr(ACERepository, "get_playbook_for_agent", staticmethod(_canary))
+        monkeypatch.setattr(EventRepository, "create_event", staticmethod(_event_noop))
+        return TestClient(app, raise_server_exceptions=False)
+
+    def test_bound_key_cannot_query_another_agents_playbook(self, monkeypatch):
+        canary: dict = {}
+        client = self._client(monkeypatch, "agent-2", canary)
+
+        resp = client.post("/memories/ace/playbook/agent", json={
+            "query": "strategies", "agent_id": "agent-1",
+        })
+
+        assert resp.status_code == 403, (
+            f"expected 403 for an agent-playbook query naming another agent, got {resp.status_code}"
+        )
+        assert not canary.get("called")
+
+    def test_bound_key_queries_its_own_playbook(self, monkeypatch):
+        canary: dict = {}
+        client = self._client(monkeypatch, "agent-1", canary)
+
+        resp = client.post("/memories/ace/playbook/agent", json={
+            "query": "strategies", "agent_id": "agent-1",
+        })
+
+        assert resp.status_code == 200, f"legitimate self-query blocked: {resp.text}"
+        assert canary.get("agent_id") == "agent-1"
