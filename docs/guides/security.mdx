@@ -77,6 +77,13 @@ Each detection category has a configurable action:
 | `CONTENT_POLICY_PII` | `flag` | `reject`, `redact`, `flag`, `allow` |
 | `CONTENT_POLICY_SECRETS` | `reject` | `reject`, `redact`, `flag`, `allow` |
 | `CONTENT_POLICY_INJECTION` | `flag` | `reject`, `redact`, `flag`, `allow` |
+| `CONTENT_POLICY_INJECTION_GLOBAL_SCOPE` | `reject` | `reject`, `inherit` |
+
+Injection is only *flagged* by default, but a memory entering **global** scope is readable by
+every agent in the project, so `CONTENT_POLICY_INJECTION_GLOBAL_SCOPE` escalates a flagged
+injection to a hard reject there. Set it to `inherit` to fall back to `CONTENT_POLICY_INJECTION`
+for global writes too. (The `/security/scan` preview reports at global scope, so it shows this
+worst-case verdict.)
 
 - **reject**: HTTP 422 returned, memory NOT stored, `SECURITY_REJECTED` event emitted
 - **redact**: Matched patterns replaced with `[REDACTED:<type>]`, memory stored with flags
@@ -275,6 +282,7 @@ config = client.get_security_config()
 | `CONTENT_POLICY_PII` | `flag` | Action for PII detections |
 | `CONTENT_POLICY_SECRETS` | `reject` | Action for secret detections |
 | `CONTENT_POLICY_INJECTION` | `flag` | Action for injection detections |
+| `CONTENT_POLICY_INJECTION_GLOBAL_SCOPE` | `reject` | Injection action for global-scope writes (`reject`/`inherit`) |
 | `ENABLE_INTEGRITY_CHECK` | `true` | Enable HMAC signing |
 | `INTEGRITY_READ_MODE` | `drop` | Verify-on-read: `off` / `warn` / `drop` (drop tampered rows) |
 | `INTEGRITY_REQUIRE_SIGNED` | `false` | Also drop unsigned/legacy rows (set after backfill) |

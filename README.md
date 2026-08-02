@@ -649,6 +649,7 @@ kubectl apply -f k8s/
 | `OPENAI_API_KEY` | — | For embeddings |
 | `AEGIS_API_KEY` | `dev-key` | API authentication |
 | `CONTENT_POLICY_INJECTION` | `flag` | `reject` / `redact` / `flag` / `allow` |
+| `CONTENT_POLICY_INJECTION_GLOBAL_SCOPE` | `reject` | Injection action for global scope: `reject` / `inherit` |
 | `CONTENT_POLICY_SECRETS` | `reject` | `reject` / `redact` / `flag` / `allow` |
 | `ENABLE_LLM_INJECTION_CLASSIFIER` | `false` | Enable Stage 4 LLM classifier |
 | `INJECTION_CLASSIFIER_MODEL` | `gpt-4o-mini` | Model for injection classification |

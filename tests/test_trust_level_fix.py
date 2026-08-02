@@ -33,6 +33,7 @@ def _make_settings(**overrides):
         "content_policy_pii": "flag",
         "content_policy_secrets": "reject",
         "content_policy_injection": "flag",
+        "content_policy_injection_global_scope": "reject",
     }
     defaults.update(overrides)
     s = MagicMock()

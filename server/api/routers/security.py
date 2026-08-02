@@ -89,6 +89,7 @@ class SecurityConfigResponse(BaseModel):
     content_policy_pii: str
     content_policy_secrets: str
     content_policy_injection: str
+    content_policy_injection_global_scope: str = "reject"
     enable_integrity_check: bool
     integrity_read_mode: str = "off"
     integrity_require_signed: bool = False
@@ -249,6 +250,7 @@ async def get_security_config(auth: AuthContext = Depends(require_admin)):
         content_policy_pii=settings.content_policy_pii,
         content_policy_secrets=settings.content_policy_secrets,
         content_policy_injection=settings.content_policy_injection,
+        content_policy_injection_global_scope=settings.content_policy_injection_global_scope,
         enable_integrity_check=settings.enable_integrity_check,
         integrity_read_mode=settings.integrity_read_mode,
         integrity_require_signed=settings.integrity_require_signed,

@@ -191,6 +191,9 @@ class ContentSecurityScanner:
         self.policy_pii: str = getattr(settings, "content_policy_pii", "flag")
         self.policy_secrets: str = getattr(settings, "content_policy_secrets", "reject")
         self.policy_injection: str = getattr(settings, "content_policy_injection", "flag")
+        # Injection action specifically for content entering global scope. Global is readable by
+        # every agent, so the default here is stricter ("reject") than the base injection policy.
+        self.policy_injection_global_scope: str = getattr(settings, "content_policy_injection_global_scope", "reject")
 
         # Stage 4: optional LLM classifier (injected via set_classifier)
         self._classifier: InjectionClassifier | None = None
@@ -337,6 +340,22 @@ class ContentSecurityScanner:
           - regex flagged injection but allowed (injection_flagged in flags)
         """
         verdict = self.scan(content, metadata)
+
+        # Global-scope injection escalation. scan() has no scope, so this lives here where scope
+        # is known. A memory entering global scope is readable by every agent in the project, so
+        # a flagged injection there is escalated to a hard reject when so configured -- ahead of
+        # the classifier early-return below, because the LLM classifier is off by default and this
+        # must apply regardless. Mirrors the Stage-4 escalation structure further down.
+        if (
+            scope == "global"
+            and self.policy_injection_global_scope == "reject"
+            and verdict.allowed
+            and "injection_flagged" in verdict.flags
+        ):
+            verdict.action = ContentAction.REJECT
+            verdict.allowed = False
+            if "injection_global_scope_rejected" not in verdict.flags:
+                verdict.flags.append("injection_global_scope_rejected")
 
         # Skip Stage 4 if classifier not configured or verdict already rejected
         if self._classifier is None or not verdict.allowed:

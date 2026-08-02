@@ -99,6 +99,9 @@ class Settings(BaseSettings):
     content_policy_pii: str = Field(default="flag", alias="CONTENT_POLICY_PII")
     content_policy_secrets: str = Field(default="reject", alias="CONTENT_POLICY_SECRETS")
     content_policy_injection: str = Field(default="flag", alias="CONTENT_POLICY_INJECTION")
+    # Injection action for content entering global scope (readable by every agent). Stricter
+    # than the base policy by default: "reject" | "inherit" (fall back to content_policy_injection).
+    content_policy_injection_global_scope: str = Field(default="reject", alias="CONTENT_POLICY_INJECTION_GLOBAL_SCOPE")
 
     # ---------- LLM Injection Classifier (Stage 4) ----------
     enable_llm_injection_classifier: bool = Field(default=False, alias="ENABLE_LLM_INJECTION_CLASSIFIER")
