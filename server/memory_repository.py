@@ -18,13 +18,14 @@ from uuid import uuid4
 
 from embedding_service import content_hash
 from models import Memory, MemoryScope, MemorySharedAgent, MemoryType
+from config import get_settings as _get_settings
 from observability import OperationNames, record_operation, record_query_execution, track_latency
 from provenance import ProvenanceInput, build_provenance_row
 from read_integrity import screen_read
 from sqlalchemy import and_, cast, delete, exists, func, not_, or_, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
-from temporal_decay import compute_relevance_score, rerank_with_decay
+from temporal_decay import compute_decay_factor, compute_relevance_score, rerank_with_decay
 
 
 def _persist_provenance(db, mem, provenance) -> None:
@@ -348,12 +349,19 @@ class MemoryRepository:
                 effective_scope = "acl_targeted_agents"
 
         # Build the query
-        # Key: ORDER BY distance LIMIT k uses the HNSW index efficiently
+        # Key: ORDER BY distance LIMIT k uses the HNSW index efficiently.
+        # Trust-weighted ranking (W2c) reorders within a candidate pool, so it must over-fetch:
+        # LIMIT top_k in SQL would leave nothing below the vector top-k to promote.
+        _ranking_settings = _get_settings()
+        _rank_on = _ranking_settings.enable_trust_weighted_ranking
+        fetch_k = top_k
+        if _rank_on:
+            fetch_k = min(max(top_k * _ranking_settings.ranking_candidate_multiplier, 50), 200)
         stmt = (
             select(Memory, distance_expr.label("distance"))
             .where(and_(*conditions))
             .order_by(distance_expr)
-            .limit(top_k)
+            .limit(fetch_k)
         )
 
         query_start = time.monotonic()
@@ -378,11 +386,28 @@ class MemoryRepository:
         # ahead of decay and telemetry so counts reflect what the caller actually receives.
         output = await screen_read(output, source="semantic_search", key_of=lambda t: t[0])
 
-        # Temporal Decay (v1.9.2): re-rank by semantic_score × decay_factor
-        if apply_decay and output:
+        if _rank_on and output:
+            # Trust-weighted ranking (W2c): fuse similarity with content trust, effectiveness,
+            # decay, and provenance depth, then truncate to top_k. score stays cosine; the fused
+            # value is annotated for relevance_score (surfaced via _mem_to_out).
+            from ranking import RankingWeights, rerank as trust_rerank
+            weights = RankingWeights.from_settings(_ranking_settings)
+            weights.validate()
+            depths = await MemoryRepository._provenance_depths(db, [mem.id for mem, _ in output])
+            reranked = trust_rerank(output, weights=weights, depths=depths)
+            output = []
+            for mem, sem, fused in reranked[:top_k]:
+                mem._ranking_score = fused
+                output.append((mem, sem))
+        elif apply_decay and output:
+            # Temporal Decay (v1.9.2): re-rank by semantic_score × decay_factor. Previously the
+            # decay-adjusted value was discarded on collapse (order changed but the surfaced score
+            # did not); annotate it so relevance_score reflects the actual ranking.
             reranked = rerank_with_decay(output)
-            # Collapse back to (mem, semantic_score) preserving semantic score unchanged
-            output = [(mem, sem) for mem, sem, _decay in reranked]
+            output = []
+            for mem, sem, decay in reranked:
+                mem._ranking_score = sem * decay
+                output.append((mem, sem))
 
         record_query_execution(
             source="semantic_search",
@@ -446,14 +471,31 @@ class MemoryRepository:
         # events on its own write session rather than this non-committing one.
         results = await screen_read(results, source="hybrid_search", key_of=lambda t: t[0])
 
-        if apply_decay and results:
+        _ranking_settings = _get_settings()
+        if _ranking_settings.enable_trust_weighted_ranking and results:
+            # Trust-weighted ranking (W2c): same fusion as semantic_search.
+            from ranking import RankingWeights, rerank as trust_rerank
+            weights = RankingWeights.from_settings(_ranking_settings)
+            weights.validate()
+            depths = await MemoryRepository._provenance_depths(db, [m.id for m, _ in results])
+            reranked = trust_rerank(results, weights=weights, depths=depths)
+            out = []
+            for mem, sem, fused in reranked:
+                mem._ranking_score = fused
+                out.append((mem, sem))
+            results = out
+        elif apply_decay and results:
+            # Bugfix: the old formula was score * (effectiveness × decay), which zeroed every
+            # unvoted memory (effectiveness is 0 with no votes). Use score × decay, matching
+            # semantic_search, and surface the decay-adjusted value as the ranking score.
             now = datetime.now(timezone.utc)
             reranked = []
             for mem, score in results:
-                rel = compute_relevance_score(mem, now)
-                reranked.append((mem, score * rel))
-            reranked.sort(key=lambda x: x[1], reverse=True)
-            results = reranked
+                decay = compute_decay_factor(mem.memory_type, mem.created_at, mem.last_accessed_at, now)
+                mem._ranking_score = score * decay
+                reranked.append((mem, score, score * decay))
+            reranked.sort(key=lambda x: x[2], reverse=True)
+            results = [(mem, sem) for mem, sem, _f in reranked]
 
         meta = {
             "mode": "hybrid",
@@ -498,6 +540,21 @@ class MemoryRepository:
         except Exception:
             record_operation(OperationNames.MEMORY_FIND_DUPLICATE, "error")
             raise
+
+    @staticmethod
+    async def _provenance_depths(db: AsyncSession, memory_ids: list[str]) -> dict[str, int]:
+        """Map memory_id -> provenance_depth for a set of candidates (one query).
+
+        Missing rows are simply absent from the map; the ranker uses a neutral prior for those.
+        """
+        if not memory_ids:
+            return {}
+        from models import MemoryProvenance
+        stmt = select(MemoryProvenance.memory_id, MemoryProvenance.provenance_depth).where(
+            MemoryProvenance.memory_id.in_(memory_ids)
+        )
+        result = await db.execute(stmt)
+        return {mid: depth for mid, depth in result.all()}
 
     @staticmethod
     async def get_provenance(db: AsyncSession, memory_id: str, project_id: str):

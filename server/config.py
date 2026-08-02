@@ -67,6 +67,18 @@ class Settings(BaseSettings):
     # ---------- Retrieval ----------
     default_top_k: int = Field(default=10, alias="DEFAULT_TOP_K")
 
+    # Trust-weighted ranking (W2c). Fuses vector similarity with CONTENT trust, effectiveness
+    # votes, temporal decay, and provenance depth. Separate from ENABLE_TRUST_LEVELS, which gates
+    # PRINCIPAL-trust *authorization* — this ranks content trust and is advisory. Off by default so
+    # ordering is unchanged until opted into. Weights are validated to sum to 1.0 at startup.
+    enable_trust_weighted_ranking: bool = Field(default=False, alias="ENABLE_TRUST_WEIGHTED_RANKING")
+    ranking_w_semantic: float = Field(default=0.60, alias="RANKING_W_SEMANTIC")
+    ranking_w_trust: float = Field(default=0.15, alias="RANKING_W_TRUST")
+    ranking_w_effectiveness: float = Field(default=0.10, alias="RANKING_W_EFFECTIVENESS")
+    ranking_w_decay: float = Field(default=0.10, alias="RANKING_W_DECAY")
+    ranking_w_provenance: float = Field(default=0.05, alias="RANKING_W_PROVENANCE")
+    ranking_candidate_multiplier: int = Field(default=4, alias="RANKING_CANDIDATE_MULTIPLIER")
+
     # ---------- Rate Limiting ----------
     rate_limit_per_minute: int = Field(default=60, alias="RATE_LIMIT_PER_MINUTE")
     rate_limit_per_hour: int = Field(default=1000, alias="RATE_LIMIT_PER_HOUR")

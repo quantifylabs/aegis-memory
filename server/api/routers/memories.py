@@ -200,7 +200,10 @@ def _mem_to_out(mem: Memory, score: float | None = None) -> MemoryOut:
         entity_id=mem.entity_id,
         sequence_number=mem.sequence_number,
         score=score,
-        relevance_score=compute_relevance_score(mem),
+        # When trust-weighted ranking (or decay) reordered the results, that fused score is the
+        # value that actually determined order; surface it. Otherwise fall back to the
+        # query-independent effectiveness×decay relevance.
+        relevance_score=getattr(mem, "_ranking_score", None) if getattr(mem, "_ranking_score", None) is not None else compute_relevance_score(mem),
         content_flags=mem.content_flags or [],
         trust_level=mem.trust_level or "internal",
         integrity_verified=getattr(mem, "integrity_verified", None),

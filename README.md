@@ -383,6 +383,11 @@ Stanford/SambaNova's research, engineered for production. Your agent made the sa
 The ACE loop remembers the fix. Stale memories polluting retrieval? Curation auto-cleans your
 playbook.
 
+With [trust-weighted ranking](https://docs.aegismemory.com/guides/security) enabled
+(`ENABLE_TRUST_WEIGHTED_RANKING`), the loop closes: effectiveness votes, content trust, decay, and
+provenance depth fuse into retrieval order, so a memory the agent found helpful actually surfaces
+higher next time — the same signal that ranks a low-trust or poisoned write *down*.
+
 <p align="center">
   <img src=".github/ace-loop.svg" alt="The ACE loop: get_playbook (generation) → complete_run auto-votes helpful on success or auto-reflects on failure (reflection) → curate promotes, flags, and consolidates (curation). The curated playbook feeds the next run." width="720">
 </p>

@@ -185,6 +185,28 @@ GET /memories/{memory_id}/provenance
 
 The active `policy_version` is also surfaced by `GET /security/config`.
 
+## Trust-weighted retrieval
+
+The same signals that make memory *safer* also make retrieval *better*. With
+`ENABLE_TRUST_WEIGHTED_RANKING=true`, retrieval stops ordering purely by vector similarity and
+fuses it with the memory's **content** trust level, its effectiveness votes, temporal decay, and
+its provenance depth:
+
+```
+score = 0.60·similarity + 0.15·trust + 0.10·effectiveness + 0.10·decay + 0.05·provenance
+```
+
+(weights are configurable via `RANKING_W_*` and validated to sum to 1.0 at startup). This is the
+control that closes the ACE loop: a memory voted helpful rises, a low-trust or deeply-derived one
+sinks, and a poisoned write that slipped past screening is ranked *below* vouched content rather
+than competing with it on raw similarity alone.
+
+Unproven signals use neutral priors — an unvoted memory or one with no provenance record is treated
+as *neutral* (0.5), never *bad* — so enabling the feature never buries the un-voted corpus. This is
+distinct from `ENABLE_TRUST_LEVELS`, which governs principal-trust *authorization*; ranking is
+advisory and weighs *content* trust. `score` in the API stays cosine similarity; the fused value is
+surfaced as `relevance_score`.
+
 ## Agent Trust Hierarchy
 
 Four trust levels following OWASP recommendations:
