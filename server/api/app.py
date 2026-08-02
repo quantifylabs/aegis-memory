@@ -54,6 +54,13 @@ except importlib.metadata.PackageNotFoundError:
 async def lifespan(app: FastAPI):
     """Lifespan context manager for startup/shutdown."""
     logger.info("Aegis Memory API starting...")
+
+    # Fail fast on a misconfigured ranking: weights that don't sum to 1.0 would silently skew
+    # every query. Only relevant when trust-weighted ranking is enabled.
+    if settings.enable_trust_weighted_ranking:
+        from ranking import RankingWeights
+        RankingWeights.from_settings(settings).validate()
+
     try:
         await init_db()
         logger.info("Database initialized")

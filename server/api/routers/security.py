@@ -28,6 +28,7 @@ from event_repository import EventRepository
 from integrity import verify_integrity
 from memory_repository import MemoryRepository
 from models import Memory, MemoryEvent, MemoryEventType
+from provenance import compute_policy_version
 from trust_levels import TrustPolicy
 
 router = APIRouter()
@@ -89,12 +90,16 @@ class SecurityConfigResponse(BaseModel):
     content_policy_pii: str
     content_policy_secrets: str
     content_policy_injection: str
+    content_policy_injection_global_scope: str = "reject"
     enable_integrity_check: bool
+    integrity_read_mode: str = "off"
+    integrity_require_signed: bool = False
     per_agent_rate_limit_per_minute: int
     per_agent_rate_limit_per_hour: int
     agent_memory_limit: int
     enable_trust_levels: bool
     llm_classifier_enabled: bool = False
+    policy_version: str | None = None
 
 
 class AuditEventOut(BaseModel):
@@ -247,12 +252,16 @@ async def get_security_config(auth: AuthContext = Depends(require_admin)):
         content_policy_pii=settings.content_policy_pii,
         content_policy_secrets=settings.content_policy_secrets,
         content_policy_injection=settings.content_policy_injection,
+        content_policy_injection_global_scope=settings.content_policy_injection_global_scope,
         enable_integrity_check=settings.enable_integrity_check,
+        integrity_read_mode=settings.integrity_read_mode,
+        integrity_require_signed=settings.integrity_require_signed,
         per_agent_rate_limit_per_minute=settings.per_agent_rate_limit_per_minute,
         per_agent_rate_limit_per_hour=settings.per_agent_rate_limit_per_hour,
         agent_memory_limit=settings.agent_memory_limit,
         enable_trust_levels=settings.enable_trust_levels,
         llm_classifier_enabled=settings.enable_llm_injection_classifier,
+        policy_version=compute_policy_version(settings),
     )
 
 

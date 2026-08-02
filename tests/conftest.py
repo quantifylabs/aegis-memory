@@ -288,6 +288,7 @@ async def _truncate_all() -> None:
     engine = create_async_engine(_test_db_url, poolclass=NullPool, echo=False)
     table_names = [
         "memory_edges",
+        "memory_provenance",
         "vote_history",
         "memory_shared_agents",
         "memory_events",

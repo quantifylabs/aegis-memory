@@ -32,6 +32,8 @@ A checklist for self-hosting Aegis Memory. All settings are environment variable
 - [ ] **`ENABLE_INTEGRITY_CHECK=true`** (default) — HMAC tamper detection on store/verify.
 - [ ] Review content policy actions (`reject | redact | flag | allow`):
       `CONTENT_POLICY_PII`, `CONTENT_POLICY_SECRETS`, `CONTENT_POLICY_INJECTION`.
+- [ ] **`CONTENT_POLICY_INJECTION_GLOBAL_SCOPE=reject`** (default) — reject flagged injection on
+      global-scope writes even when the base injection policy only flags.
 - [ ] Set limits appropriate to your data: `CONTENT_MAX_LENGTH`, `METADATA_MAX_DEPTH`,
       `METADATA_MAX_KEYS`.
 - [ ] Decide whether to enforce trust levels: **`ENABLE_TRUST_LEVELS`** (default `false`).

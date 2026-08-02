@@ -256,10 +256,11 @@ so `guard` and the server cannot drift.
 ## Security capabilities
 
 Aegis implements [OWASP AI Agent Security](https://cheatsheetseries.owasp.org/cheatsheets/AI_Agent_Security_Cheat_Sheet.html)
-recommendations natively. Six capabilities, none optional:
+recommendations natively. Seven capabilities, none optional:
 
 1. **[4-stage content security pipeline](https://docs.aegismemory.com/guides/security)** — input validation, sensitive-data scanning, prompt-injection detection, and an optional LLM-based injection classifier. On every memory write.
-2. **[HMAC-SHA256 integrity signing](https://docs.aegismemory.com/guides/security)** — tamper detection on store, verification on demand. You know if a memory was modified.
+2. **[HMAC-SHA256 integrity, signed on write and verified on read](https://docs.aegismemory.com/guides/security)** — the signature covers scope and trust level, not just content, and every retrieval path recomputes it: a memory tampered with directly in the database is dropped before it reaches a prompt, not merely flagged after the fact.
+7. **[Provenance-native memory](https://docs.aegismemory.com/guides/security)** — every memory carries an immutable, HMAC-signed origin record: which channel produced it, the untrusted inputs that tainted it, and the exact policy verdict and version that admitted it. Security stops being a gate in front of memory and becomes a property of the memory itself.
 3. **[OWASP 4-tier trust hierarchy](https://docs.aegismemory.com/guides/security)** — untrusted, internal, privileged, system. Agents get compromised; Aegis limits the blast radius.
 4. **[Cryptographic agent binding](https://docs.aegismemory.com/guides/security)** — every route resolves its project from the authenticated key, and for agent-bound keys its acting agent too. A bound key can't be talked into a request body that says "I'm the admin agent." Unbound project keys act for the whole application — see [Threat model](#threat-model).
 5. **[ACE loop](https://docs.aegismemory.com/guides/ace-patterns)** — generation, reflection, curation. Agents that learn from their own mistakes and promote what works.
@@ -381,6 +382,11 @@ Aegis Memory ships a complete ACE loop — the Generation → Reflection → Cur
 Stanford/SambaNova's research, engineered for production. Your agent made the same mistake 5 times?
 The ACE loop remembers the fix. Stale memories polluting retrieval? Curation auto-cleans your
 playbook.
+
+With [trust-weighted ranking](https://docs.aegismemory.com/guides/security) enabled
+(`ENABLE_TRUST_WEIGHTED_RANKING`), the loop closes: effectiveness votes, content trust, decay, and
+provenance depth fuse into retrieval order, so a memory the agent found helpful actually surfaces
+higher next time — the same signal that ranks a low-trust or poisoned write *down*.
 
 <p align="center">
   <img src=".github/ace-loop.svg" alt="The ACE loop: get_playbook (generation) → complete_run auto-votes helpful on success or auto-reflects on failure (reflection) → curate promotes, flags, and consolidates (curation). The curated playbook feeds the next run." width="720">
@@ -527,13 +533,13 @@ Pick **Aegis Memory** when most of these are true:
 
 ## What's shipped vs roadmap
 
-Everything described above is **shipped and released** on PyPI as of `aegis-memory` v2.6.0
-(2026-06-25). No feature in this README is aspirational.
+Everything described above is **shipped and released** on PyPI as of `aegis-memory` v2.7.0
+(2026-08-02). No feature in this README is aspirational.
 
 | Capability | Status | Since |
 |---|---|---|
 | 4-stage content security pipeline | ✅ Shipped | core |
-| HMAC-SHA256 integrity verification | ✅ Shipped | core |
+| HMAC-SHA256 integrity, signed on write + verified on read | ✅ Shipped | v2.7.0 |
 | 4-tier trust hierarchy + scope ACLs | ✅ Shipped | core |
 | Multi-agent coordination + cross-agent query | ✅ Shipped | core |
 | ACE loop (vote / reflection / playbook / curation) | ✅ Shipped | core |
@@ -544,6 +550,8 @@ Everything described above is **shipped and released** on PyPI as of `aegis-memo
 | Sigstore-signed releases | ✅ Shipped | v2.5.2 |
 | Claude Code plugin + keyless local MCP mode | ✅ Shipped | v2.6.0 |
 | Notebook (`.ipynb`) ingestion + inline fix/verify-loop for `inspect` | ✅ Shipped | v2.6.0 |
+| Provenance-native memory (immutable HMAC-signed origin record) | ✅ Shipped | v2.7.0 |
+| Trust-weighted retrieval ranking | ✅ Shipped | v2.7.0 |
 
 **Directions we're exploring** (not commitments — track them in
 [Discussions](https://github.com/quantifylabs/aegis-memory/discussions) and the
@@ -649,6 +657,7 @@ kubectl apply -f k8s/
 | `OPENAI_API_KEY` | — | For embeddings |
 | `AEGIS_API_KEY` | `dev-key` | API authentication |
 | `CONTENT_POLICY_INJECTION` | `flag` | `reject` / `redact` / `flag` / `allow` |
+| `CONTENT_POLICY_INJECTION_GLOBAL_SCOPE` | `reject` | Injection action for global scope: `reject` / `inherit` |
 | `CONTENT_POLICY_SECRETS` | `reject` | `reject` / `redact` / `flag` / `allow` |
 | `ENABLE_LLM_INJECTION_CLASSIFIER` | `false` | Enable Stage 4 LLM classifier |
 | `INJECTION_CLASSIFIER_MODEL` | `gpt-4o-mini` | Model for injection classification |

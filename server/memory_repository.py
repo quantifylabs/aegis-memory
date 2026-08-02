@@ -18,11 +18,29 @@ from uuid import uuid4
 
 from embedding_service import content_hash
 from models import Memory, MemoryScope, MemorySharedAgent, MemoryType
+from config import get_settings as _get_settings
 from observability import OperationNames, record_operation, record_query_execution, track_latency
+from provenance import ProvenanceInput, build_provenance_row
+from read_integrity import screen_read
 from sqlalchemy import and_, cast, delete, exists, func, not_, or_, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
-from temporal_decay import compute_relevance_score, rerank_with_decay
+from temporal_decay import compute_decay_factor, compute_relevance_score, rerank_with_decay
+
+
+def _persist_provenance(db, mem, provenance) -> None:
+    """Write a memory's immutable provenance row. Synthesizes an 'unattributed' record when a
+    caller supplies none, so no memory is ever left without an origin record."""
+    from config import get_settings
+
+    if provenance is None:
+        provenance = ProvenanceInput(origin_channel="unattributed", origin_kind="agent")
+        record_operation(OperationNames.MEMORY_ADD, "unattributed_provenance")
+    signing_key = get_settings().get_integrity_key()
+    row = build_provenance_row(
+        memory_id=mem.id, project_id=mem.project_id, prov=provenance, signing_key=signing_key,
+    )
+    db.add(row)
 
 
 class MemoryRepository:
@@ -63,8 +81,15 @@ class MemoryRepository:
         integrity_hash: str | None = None,       # Content Security
         content_flags: list[str] | None = None,  # Content Security
         trust_level: str = "internal",           # Content Security
+        provenance=None,                          # Provenance (W2a): ProvenanceInput | None
     ) -> Memory:
-        """Add a single memory."""
+        """Add a single memory.
+
+        ``provenance`` is the choke point for W2a: when a ProvenanceInput is supplied, an immutable
+        HMAC-signed MemoryProvenance row is written in the same flush. When it is omitted (a
+        third-party/legacy caller), an "unattributed" record is synthesized and a metric recorded,
+        so a memory is never left with no origin record at all.
+        """
         memory_id = uuid4().hex
 
         # Compute expiration time upfront (avoids runtime TTL checks)
@@ -104,6 +129,9 @@ class MemoryRepository:
             with track_latency(OperationNames.MEMORY_ADD):
                 db.add(mem)
                 await db.flush()
+
+                # Provenance (W2a): write the immutable origin record in the same flush.
+                _persist_provenance(db, mem, provenance)
 
                 # Dual-write: populate join table for ACL
                 if shared_with_agents:
@@ -169,6 +197,11 @@ class MemoryRepository:
         try:
             with track_latency(OperationNames.MEMORY_ADD_BATCH):
                 db.add_all(objs)
+                await db.flush()
+
+                # Provenance (W2a): one immutable record per inserted memory.
+                for i, obj in enumerate(objs):
+                    _persist_provenance(db, obj, memories[i].get("provenance"))
                 await db.flush()
 
                 # Dual-write: populate join table for ACL
@@ -316,12 +349,19 @@ class MemoryRepository:
                 effective_scope = "acl_targeted_agents"
 
         # Build the query
-        # Key: ORDER BY distance LIMIT k uses the HNSW index efficiently
+        # Key: ORDER BY distance LIMIT k uses the HNSW index efficiently.
+        # Trust-weighted ranking (W2c) reorders within a candidate pool, so it must over-fetch:
+        # LIMIT top_k in SQL would leave nothing below the vector top-k to promote.
+        _ranking_settings = _get_settings()
+        _rank_on = _ranking_settings.enable_trust_weighted_ranking
+        fetch_k = top_k
+        if _rank_on:
+            fetch_k = min(max(top_k * _ranking_settings.ranking_candidate_multiplier, 50), 200)
         stmt = (
             select(Memory, distance_expr.label("distance"))
             .where(and_(*conditions))
             .order_by(distance_expr)
-            .limit(top_k)
+            .limit(fetch_k)
         )
 
         query_start = time.monotonic()
@@ -342,11 +382,32 @@ class MemoryRepository:
             if score >= min_score:
                 output.append((mem, score))
 
-        # Temporal Decay (v1.9.2): re-rank by semantic_score × decay_factor
-        if apply_decay and output:
+        # Verify-on-read (W2b): drop tamper-detected rows before they enter the result set,
+        # ahead of decay and telemetry so counts reflect what the caller actually receives.
+        output = await screen_read(output, source="semantic_search", key_of=lambda t: t[0])
+
+        if _rank_on and output:
+            # Trust-weighted ranking (W2c): fuse similarity with content trust, effectiveness,
+            # decay, and provenance depth, then truncate to top_k. score stays cosine; the fused
+            # value is annotated for relevance_score (surfaced via _mem_to_out).
+            from ranking import RankingWeights, rerank as trust_rerank
+            weights = RankingWeights.from_settings(_ranking_settings)
+            weights.validate()
+            depths = await MemoryRepository._provenance_depths(db, [mem.id for mem, _ in output])
+            reranked = trust_rerank(output, weights=weights, depths=depths)
+            output = []
+            for mem, sem, fused in reranked[:top_k]:
+                mem._ranking_score = fused
+                output.append((mem, sem))
+        elif apply_decay and output:
+            # Temporal Decay (v1.9.2): re-rank by semantic_score × decay_factor. Previously the
+            # decay-adjusted value was discarded on collapse (order changed but the surfaced score
+            # did not); annotate it so relevance_score reflects the actual ranking.
             reranked = rerank_with_decay(output)
-            # Collapse back to (mem, semantic_score) preserving semantic score unchanged
-            output = [(mem, sem) for mem, sem, _decay in reranked]
+            output = []
+            for mem, sem, decay in reranked:
+                mem._ranking_score = sem * decay
+                output.append((mem, sem))
 
         record_query_execution(
             source="semantic_search",
@@ -388,10 +449,21 @@ class MemoryRepository:
         """
         from hybrid_retrieval import HybridRetriever
 
+        _ranking_settings = _get_settings()
+        _rank_on = _ranking_settings.enable_trust_weighted_ranking
+        # Over-fetch when trust-weighted ranking is on, mirroring semantic_search: otherwise
+        # HybridRetriever returns only top_k and the reranker can only permute that window, so a
+        # trusted/effective candidate just below the hybrid top-k could never be promoted.
+        fetch_k = top_k
+        pool = candidate_pool
+        if _rank_on:
+            fetch_k = min(max(top_k * _ranking_settings.ranking_candidate_multiplier, 50), 200)
+            pool = max(candidate_pool, fetch_k)
+
         results = await HybridRetriever.search(
             db, query=query, query_embedding=query_embedding,
             project_id=project_id, namespace=namespace,
-            top_k=top_k, candidate_pool=candidate_pool,
+            top_k=fetch_k, candidate_pool=pool,
         )
 
         # ACL filter (mirror semantic_search behavior).
@@ -406,14 +478,43 @@ class MemoryRepository:
                 if m.scope == MemoryScope.GLOBAL.value
             ]
 
-        if apply_decay and results:
+        # Verify-on-read (W2b). This route runs on get_read_db, so screen_read emits its drop
+        # events on its own write session rather than this non-committing one.
+        results = await screen_read(results, source="hybrid_search", key_of=lambda t: t[0])
+
+        if _rank_on and results:
+            # Trust-weighted ranking (W2c). The hybrid channel's scores are raw RRF values
+            # (~0.01-0.03), not the ~[0,1] cosine similarities ranking.fuse expects, so a 0.60
+            # semantic weight would contribute ~0.02 while trust alone contributes up to 0.15 —
+            # non-semantic priors would dominate. Min-max normalize the RRF scores to [0,1] first
+            # so the semantic weight means the same thing it does on the semantic path.
+            from ranking import RankingWeights, rerank as trust_rerank
+            weights = RankingWeights.from_settings(_ranking_settings)
+            weights.validate()
+            raw = [s for _, s in results]
+            lo, hi = min(raw), max(raw)
+            span = hi - lo
+            orig = {m.id: s for m, s in results}
+            normalized = [(m, (s - lo) / span if span > 0 else 1.0) for (m, s) in results]
+            depths = await MemoryRepository._provenance_depths(db, [m.id for m, _ in normalized])
+            reranked = trust_rerank(normalized, weights=weights, depths=depths)
+            out = []
+            for mem, _sem_norm, fused in reranked[:top_k]:
+                mem._ranking_score = fused
+                out.append((mem, orig[mem.id]))  # keep the original hybrid score in the tuple
+            results = out
+        elif apply_decay and results:
+            # Bugfix: the old formula was score * (effectiveness × decay), which zeroed every
+            # unvoted memory (effectiveness is 0 with no votes). Use score × decay, matching
+            # semantic_search, and surface the decay-adjusted value as the ranking score.
             now = datetime.now(timezone.utc)
             reranked = []
             for mem, score in results:
-                rel = compute_relevance_score(mem, now)
-                reranked.append((mem, score * rel))
-            reranked.sort(key=lambda x: x[1], reverse=True)
-            results = reranked
+                decay = compute_decay_factor(mem.memory_type, mem.created_at, mem.last_accessed_at, now)
+                mem._ranking_score = score * decay
+                reranked.append((mem, score, score * decay))
+            reranked.sort(key=lambda x: x[2], reverse=True)
+            results = [(mem, sem) for mem, sem, _f in reranked]
 
         meta = {
             "mode": "hybrid",
@@ -458,6 +559,32 @@ class MemoryRepository:
         except Exception:
             record_operation(OperationNames.MEMORY_FIND_DUPLICATE, "error")
             raise
+
+    @staticmethod
+    async def _provenance_depths(db: AsyncSession, memory_ids: list[str]) -> dict[str, int]:
+        """Map memory_id -> provenance_depth for a set of candidates (one query).
+
+        Missing rows are simply absent from the map; the ranker uses a neutral prior for those.
+        """
+        if not memory_ids:
+            return {}
+        from models import MemoryProvenance
+        stmt = select(MemoryProvenance.memory_id, MemoryProvenance.provenance_depth).where(
+            MemoryProvenance.memory_id.in_(memory_ids)
+        )
+        result = await db.execute(stmt)
+        return {mid: depth for mid, depth in result.all()}
+
+    @staticmethod
+    async def get_provenance(db: AsyncSession, memory_id: str, project_id: str):
+        """Fetch the immutable provenance row for a memory (or None)."""
+        from models import MemoryProvenance
+        stmt = select(MemoryProvenance).where(
+            MemoryProvenance.memory_id == memory_id,
+            MemoryProvenance.project_id == project_id,
+        )
+        result = await db.execute(stmt)
+        return result.scalar_one_or_none()
 
     @staticmethod
     async def get_by_id(
@@ -632,7 +759,10 @@ class MemoryRepository:
             with track_latency(OperationNames.MEMORY_GET_HANDOFF):
                 result = await db.execute(stmt)
             record_operation(OperationNames.MEMORY_GET_HANDOFF, "success")
-            return [(mem, score) for mem, score in result.all()]
+            results = [(mem, score) for mem, score in result.all()]
+            # Verify-on-read (W2b): a handoff copies mem.content into the successor's key_facts,
+            # so a tampered memory here is a direct delivery vector -- screen before it leaves.
+            return await screen_read(results, source="handoff", key_of=lambda t: t[0])
         except Exception:
             record_operation(OperationNames.MEMORY_GET_HANDOFF, "error")
             raise
@@ -670,7 +800,7 @@ class MemoryRepository:
             .limit(limit)
         )
         result = await db.execute(stmt)
-        return list(result.scalars().all())
+        return await screen_read(list(result.scalars().all()), source="session_timeline")
 
     @staticmethod
     async def get_entity_facts(
@@ -702,7 +832,7 @@ class MemoryRepository:
             .limit(limit)
         )
         result = await db.execute(stmt)
-        return list(result.scalars().all())
+        return await screen_read(list(result.scalars().all()), source="entity_facts")
 
     # -------------------------------------------------------------------------
     # Temporal Decay (v1.9.2)

@@ -173,6 +173,19 @@ async def load_genesis_playbook(
                 )
 
                 db.add(memory)
+                await db.flush()
+
+                # Provenance (W2a): genesis entries are system-seeded, always global.
+                from config import get_settings
+                from provenance import ProvenanceInput, build_provenance_row
+                db.add(build_provenance_row(
+                    memory_id=memory.id, project_id=GENESIS_PROJECT_ID,
+                    prov=ProvenanceInput(
+                        origin_channel="genesis_seed", origin_kind="system",
+                        admitted_scope=MemoryScope.GLOBAL.value,
+                    ),
+                    signing_key=get_settings().get_integrity_key(),
+                ))
                 stats["loaded"] += 1
 
             except Exception as e:

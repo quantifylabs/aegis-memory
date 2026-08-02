@@ -67,6 +67,18 @@ class Settings(BaseSettings):
     # ---------- Retrieval ----------
     default_top_k: int = Field(default=10, alias="DEFAULT_TOP_K")
 
+    # Trust-weighted ranking (W2c). Fuses vector similarity with CONTENT trust, effectiveness
+    # votes, temporal decay, and provenance depth. Separate from ENABLE_TRUST_LEVELS, which gates
+    # PRINCIPAL-trust *authorization* — this ranks content trust and is advisory. Off by default so
+    # ordering is unchanged until opted into. Weights are validated to sum to 1.0 at startup.
+    enable_trust_weighted_ranking: bool = Field(default=False, alias="ENABLE_TRUST_WEIGHTED_RANKING")
+    ranking_w_semantic: float = Field(default=0.60, alias="RANKING_W_SEMANTIC")
+    ranking_w_trust: float = Field(default=0.15, alias="RANKING_W_TRUST")
+    ranking_w_effectiveness: float = Field(default=0.10, alias="RANKING_W_EFFECTIVENESS")
+    ranking_w_decay: float = Field(default=0.10, alias="RANKING_W_DECAY")
+    ranking_w_provenance: float = Field(default=0.05, alias="RANKING_W_PROVENANCE")
+    ranking_candidate_multiplier: int = Field(default=4, alias="RANKING_CANDIDATE_MULTIPLIER")
+
     # ---------- Rate Limiting ----------
     rate_limit_per_minute: int = Field(default=60, alias="RATE_LIMIT_PER_MINUTE")
     rate_limit_per_hour: int = Field(default=1000, alias="RATE_LIMIT_PER_HOUR")
@@ -99,6 +111,9 @@ class Settings(BaseSettings):
     content_policy_pii: str = Field(default="flag", alias="CONTENT_POLICY_PII")
     content_policy_secrets: str = Field(default="reject", alias="CONTENT_POLICY_SECRETS")
     content_policy_injection: str = Field(default="flag", alias="CONTENT_POLICY_INJECTION")
+    # Injection action for content entering global scope (readable by every agent). Stricter
+    # than the base policy by default: "reject" | "inherit" (fall back to content_policy_injection).
+    content_policy_injection_global_scope: str = Field(default="reject", alias="CONTENT_POLICY_INJECTION_GLOBAL_SCOPE")
 
     # ---------- LLM Injection Classifier (Stage 4) ----------
     enable_llm_injection_classifier: bool = Field(default=False, alias="ENABLE_LLM_INJECTION_CLASSIFIER")
@@ -108,6 +123,12 @@ class Settings(BaseSettings):
     injection_classifier_confidence_threshold: float = Field(default=0.7, alias="INJECTION_CLASSIFIER_CONFIDENCE_THRESHOLD")
 
     enable_integrity_check: bool = Field(default=True, alias="ENABLE_INTEGRITY_CHECK")
+    # Verify-on-read (W2b). "off" = return everything (pre-W2b behavior); "warn" = annotate
+    # integrity_verified and emit an event but return the row; "drop" = exclude a row whose hash
+    # MISMATCHES and emit an event. Unsigned/legacy rows are dropped only when
+    # integrity_require_signed is on, so drop is safe before the backfill has run.
+    integrity_read_mode: str = Field(default="drop", alias="INTEGRITY_READ_MODE")
+    integrity_require_signed: bool = Field(default=False, alias="INTEGRITY_REQUIRE_SIGNED")
     per_agent_rate_limit_per_minute: int = Field(default=30, alias="PER_AGENT_RATE_LIMIT_PER_MINUTE")
     per_agent_rate_limit_per_hour: int = Field(default=500, alias="PER_AGENT_RATE_LIMIT_PER_HOUR")
     agent_memory_limit: int = Field(default=10_000, alias="AGENT_MEMORY_LIMIT")

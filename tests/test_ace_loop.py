@@ -82,7 +82,8 @@ class TestAceRunModel:
     def test_event_type_total_count(self):
         from models import MemoryEventType
         # 16 baseline + 4 Context Hub (v2.3.0) + 4 Memory Depth (v2.4.0) + 1 UPDATED (v2.6.1)
-        assert len(MemoryEventType) == 25
+        # + 4 Provenance (v3 / W2a): scope_changed, trust_changed, promoted, deduplicated
+        assert len(MemoryEventType) == 29
 
 
 # ============================================================================

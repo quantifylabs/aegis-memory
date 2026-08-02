@@ -8,17 +8,21 @@ import time
 from datetime import datetime
 
 from ace_repository import ACERepository
-from api.dependencies.auth import check_rate_limit
+from api.dependencies.auth import AuthContext, check_rate_limit, get_auth_context
 from api.dependencies.database import get_db
+from config import get_settings
 from embedding_service import get_embedding_service
 from event_repository import EventRepository
 from fastapi import APIRouter, Depends, HTTPException
+from memory_authz import effective_agent_id, read_scope_restriction
 from models import MemoryEventType
 from observability import OperationNames, record_operation, track_latency
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter()
+
+_settings = get_settings()
 
 
 # ---------- Request/Response Models ----------
@@ -110,6 +114,7 @@ async def _emit_event(
 async def get_playbook_for_agent(
     body: AgentPlaybookRequest,
     project_id: str = Depends(check_rate_limit),
+    auth: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -117,8 +122,14 @@ async def get_playbook_for_agent(
 
     ACE Loop: Before starting a task, query agent-specific strategies
     and reflections that have been validated by past runs.
+
+    The agent identity comes from the API key, not the request body: a bound key may only
+    query its own playbook (the ACL keys off ``agent_id``, so a spoofed id would return
+    another agent's private entries).
     """
     start = time.monotonic()
+    acting_agent_id = effective_agent_id(auth, body.agent_id)
+    scope_filter = read_scope_restriction(auth, enforce_principal_trust=_settings.enable_trust_levels)
     embed_service = get_embedding_service()
 
     query_embedding = await embed_service.embed_single(body.query, db)
@@ -127,11 +138,12 @@ async def get_playbook_for_agent(
         db,
         query_embedding=query_embedding,
         project_id=project_id,
-        agent_id=body.agent_id,
+        agent_id=acting_agent_id,
         namespace=body.namespace,
         task_type=body.task_type,
         top_k=body.top_k,
         min_effectiveness=body.min_effectiveness,
+        scope_filter=scope_filter,
     )
 
     elapsed_ms = (time.monotonic() - start) * 1000
@@ -140,7 +152,7 @@ async def get_playbook_for_agent(
         db,
         project_id=project_id,
         namespace=body.namespace,
-        agent_id=body.agent_id,
+        agent_id=acting_agent_id,
         event_type=MemoryEventType.QUERIED.value,
         payload={
             "source": "playbook_agent",
@@ -174,6 +186,7 @@ async def get_playbook_for_agent(
 async def curate(
     body: CurateRequest,
     project_id: str = Depends(check_rate_limit),
+    auth: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -183,14 +196,21 @@ async def curate(
     - Promoted: high-effectiveness entries validated by runs
     - Flagged: low-effectiveness entries for deprecation
     - Consolidation candidates: similar entries that could be merged
+
+    A bound key curates its own agent's memories; an unbound key orchestrates as the
+    application and may curate any agent or the whole project (same posture as handoff
+    and the decay sweep).
     """
+    # For a bound key this pins the curation to the key's agent even when the body names
+    # no agent at all -- a project-wide report would include other agents' content.
+    acting_agent_id = effective_agent_id(auth, body.agent_id)
     try:
         with track_latency(OperationNames.MEMORY_CURATE):
             result = await ACERepository.curate(
                 db,
                 project_id=project_id,
                 namespace=body.namespace,
-                agent_id=body.agent_id,
+                agent_id=acting_agent_id,
                 top_k=body.top_k,
                 min_effectiveness_threshold=body.min_effectiveness_threshold,
             )
@@ -224,6 +244,7 @@ class ConsolidateRequest(BaseModel):
 async def consolidate_memories(
     body: ConsolidateRequest,
     project_id: str = Depends(check_rate_limit),
+    auth: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -235,8 +256,14 @@ async def consolidate_memories(
     is_deprecated=True and metadata.consolidated_into).
 
     dry_run=True (default) returns the plan without applying.
+
+    Consolidation rewrites memory content, so it is agent-authorized like any other
+    mutation: a bound key consolidates only its own agent's memories; an unbound key
+    orchestrates as the application.
     """
     from consolidation import SemanticConsolidator
+
+    acting_agent_id = effective_agent_id(auth, body.agent_id)
 
     llm = None
     if body.use_llm:
@@ -249,7 +276,7 @@ async def consolidate_memories(
         db,
         project_id=project_id,
         namespace=body.namespace,
-        agent_id=body.agent_id,
+        agent_id=acting_agent_id,
         dry_run=body.dry_run,
         max_pairs=body.max_pairs,
     )

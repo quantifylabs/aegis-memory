@@ -20,7 +20,9 @@ from typing import Protocol
 from sqlalchemy import and_, not_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from config import get_settings
 from event_repository import EventRepository
+from integrity import sign_memory
 from models import Memory, MemoryEventType
 
 
@@ -103,6 +105,24 @@ class SemanticConsolidator:
         dry_run: bool = True,
     ) -> dict:
         """Merge a pair. Returns plan (and applies if dry_run=False)."""
+        # Refuse to consolidate a tamper-detected input. Re-signing the merge would compute a
+        # fresh valid HMAC over content derived from an unverified row, permanently laundering the
+        # tampering signal (the merged keeper would then pass verify-on-read). Only a genuine
+        # mismatch blocks; unsigned/legacy rows are not tampering and consolidate normally.
+        settings = get_settings()
+        if settings.enable_integrity_check:
+            from read_integrity import classify
+            key = settings.get_integrity_key()
+            tampered = [m.id for m in (memory_a, memory_b) if classify(m, key) == "mismatched"]
+            if tampered:
+                return {
+                    "keeper_id": None, "loser_id": None,
+                    "merged_content_preview": None,
+                    "strategy": "skipped_integrity_mismatch",
+                    "applied": False,
+                    "tampered_memory_ids": tampered,
+                }
+
         if self.llm is None:
             keeper, loser = (
                 (memory_a, memory_b)
@@ -131,6 +151,13 @@ class SemanticConsolidator:
             consolidated_from.append(loser.id)
             keeper_meta["consolidated_from"] = consolidated_from
             keeper.metadata_json = keeper_meta
+
+            # The keeper's content just changed, so its stored HMAC is now stale. Re-sign it,
+            # or verify-on-read (and POST /security/verify) would flag a legitimately
+            # consolidated memory as tampered.
+            settings = get_settings()
+            if settings.enable_integrity_check:
+                keeper.integrity_hash = sign_memory(keeper, settings.get_integrity_key())
 
             loser.is_deprecated = True
             loser.deprecated_at = datetime.now(timezone.utc)

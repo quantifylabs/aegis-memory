@@ -77,6 +77,13 @@ Each detection category has a configurable action:
 | `CONTENT_POLICY_PII` | `flag` | `reject`, `redact`, `flag`, `allow` |
 | `CONTENT_POLICY_SECRETS` | `reject` | `reject`, `redact`, `flag`, `allow` |
 | `CONTENT_POLICY_INJECTION` | `flag` | `reject`, `redact`, `flag`, `allow` |
+| `CONTENT_POLICY_INJECTION_GLOBAL_SCOPE` | `reject` | `reject`, `inherit` |
+
+Injection is only *flagged* by default, but a memory entering **global** scope is readable by
+every agent in the project, so `CONTENT_POLICY_INJECTION_GLOBAL_SCOPE` escalates a flagged
+injection to a hard reject there. Set it to `inherit` to fall back to `CONTENT_POLICY_INJECTION`
+for global writes too. (The `/security/scan` preview reports at global scope, so it shows this
+worst-case verdict.)
 
 - **reject**: HTTP 422 returned, memory NOT stored, `SECURITY_REJECTED` event emitted
 - **redact**: Matched patterns replaced with `[REDACTED:<type>]`, memory stored with flags
@@ -89,9 +96,32 @@ Every new memory is signed with HMAC-SHA256 at storage time.
 
 ### How It Works
 
-Canonical message format: `{project_id}:{agent_id}:{content}`
+Memories are signed with the **v2** hash format, stored with a `v2:` prefix. The signed message
+is domain-separated and delimited with the ASCII unit separator (`\x1f`):
+
+```
+aegis-mem-v2 ␟ {project_id} ␟ {agent_id} ␟ {scope} ␟ {trust_level} ␟ {content}
+```
+
+Covering `scope` and `trust_level` (not just content) means a direct database edit that flips a
+memory from `agent-private` to `global`, or relabels its trust, now breaks the hash — the v1 format
+(`{project_id}:{agent_id}:{content}`) could not detect those. The delimiter prevents one field's
+contents from masquerading as the next, and the `aegis-mem-v2` domain prefix keeps a memory MAC
+from being replayed as any other Aegis MAC.
 
 The HMAC is computed using `AEGIS_INTEGRITY_KEY` (falls back to `AEGIS_API_KEY`).
+
+**Legacy rows.** Memories written before v2 (and Context Hub prompts/skills/subagents) carry the
+bare-hex v1 hash; `verify_integrity` recognizes both formats, so nothing breaks during migration.
+Upgrade existing rows to v2 with the backfill script — required before turning on
+`INTEGRITY_REQUIRE_SIGNED` (see the verify-on-read guide):
+
+```bash
+python scripts/backfill_integrity.py --dry-run   # report counts
+python scripts/backfill_integrity.py             # sign unsigned rows, upgrade v1 -> v2
+```
+
+The script is idempotent and batched; `--project-id` scopes it to one project.
 
 ### Verification
 
@@ -101,6 +131,81 @@ POST /security/verify/{memory_id}
 ```
 
 Returns whether the stored hash matches the recomputed hash. Legacy rows without hashes return `has_hash: false`.
+
+### Verify on read
+
+Signing on write only helps if the hash is checked on the way back out. Every retrieval path —
+`/memories/query`, `/memories/hybrid_query`, `GET /memories/{id}`, `/memories/handoff`, the typed
+timeline/entity reads, and the context bundle — recomputes the HMAC and acts on the result
+according to `INTEGRITY_READ_MODE`:
+
+| Mode | Mismatched hash (tampered) | Unsigned / legacy row |
+|------|----------------------------|-----------------------|
+| `off` | returned | returned |
+| `warn` | returned, `integrity_verified: false`, event emitted | returned, `integrity_verified: false` |
+| `drop` (default) | **excluded**, `INTEGRITY_FAILED` event emitted | returned (unless `INTEGRITY_REQUIRE_SIGNED=true`) |
+
+A **mismatch** is an active tamper signal — a row whose content, scope, or trust was edited out
+from under its signature — so `drop` excludes it and it never reaches a prompt. An **unsigned** row
+is merely un-upgraded, so it is kept until you opt in with `INTEGRITY_REQUIRE_SIGNED=true`. That
+split makes `drop` safe to run before the backfill; the hardened end state, after
+`scripts/backfill_integrity.py` has signed the corpus, is `INTEGRITY_READ_MODE=drop` +
+`INTEGRITY_REQUIRE_SIGNED=true`.
+
+Drops are recorded as `INTEGRITY_FAILED` in the security audit log (`GET /security/audit`),
+including on the replica-safe read routes — the event is committed on a dedicated write session.
+
+`POST /memories/export` is the deliberate exception: it annotates each row with an
+`integrity_status` field and never drops, because a backup should show which rows are tampered,
+not silently omit them.
+
+## Provenance
+
+Every memory carries an immutable, HMAC-signed **provenance record** (`memory_provenance`, 1:1 with
+the memory) written in the same transaction as the memory itself. It captures where the memory came
+from — origin channel and kind, the producing agent and API key, the source run/interaction, and
+its depth in a derivation chain — and, crucially, *how it was admitted*: the full content-security
+verdict, the taint set (trust label + the detections that fired), and a `policy_version` hash over
+the policy configuration and scanner-rules version in effect at the time.
+
+The record is signed with a domain-separated HMAC (distinct from the content signature, so one can
+never be replayed as the other) and is **never mutated**. Promotions — a scope or trust relabel —
+are recorded as `SCOPE_CHANGED` / `TRUST_CHANGED` events in the audit log rather than by editing the
+record, so the origin is a fixed fact and the history is an append-only trail.
+
+Every write channel populates it through one choke point (`MemoryRepository.add`); a source-derived
+test fails CI if a new write path forgets to. A deduplicated write is recorded as a `DEDUPLICATED`
+event so a second, differently-originated write of the same content stays auditable while the first
+write's provenance stands.
+
+```bash
+# Inspect a memory's origin, HMAC status, and promotion history
+GET /memories/{memory_id}/provenance
+```
+
+The active `policy_version` is also surfaced by `GET /security/config`.
+
+## Trust-weighted retrieval
+
+The same signals that make memory *safer* also make retrieval *better*. With
+`ENABLE_TRUST_WEIGHTED_RANKING=true`, retrieval stops ordering purely by vector similarity and
+fuses it with the memory's **content** trust level, its effectiveness votes, temporal decay, and
+its provenance depth:
+
+```
+score = 0.60·similarity + 0.15·trust + 0.10·effectiveness + 0.10·decay + 0.05·provenance
+```
+
+(weights are configurable via `RANKING_W_*` and validated to sum to 1.0 at startup). This is the
+control that closes the ACE loop: a memory voted helpful rises, a low-trust or deeply-derived one
+sinks, and a poisoned write that slipped past screening is ranked *below* vouched content rather
+than competing with it on raw similarity alone.
+
+Unproven signals use neutral priors — an unvoted memory or one with no provenance record is treated
+as *neutral* (0.5), never *bad* — so enabling the feature never buries the un-voted corpus. This is
+distinct from `ENABLE_TRUST_LEVELS`, which governs principal-trust *authorization*; ranking is
+advisory and weighs *content* trust. `score` in the API stays cosine similarity; the fused value is
+surfaced as `relevance_score`.
 
 ## Agent Trust Hierarchy
 
@@ -225,7 +330,10 @@ config = client.get_security_config()
 | `CONTENT_POLICY_PII` | `flag` | Action for PII detections |
 | `CONTENT_POLICY_SECRETS` | `reject` | Action for secret detections |
 | `CONTENT_POLICY_INJECTION` | `flag` | Action for injection detections |
+| `CONTENT_POLICY_INJECTION_GLOBAL_SCOPE` | `reject` | Injection action for global-scope writes (`reject`/`inherit`) |
 | `ENABLE_INTEGRITY_CHECK` | `true` | Enable HMAC signing |
+| `INTEGRITY_READ_MODE` | `drop` | Verify-on-read: `off` / `warn` / `drop` (drop tampered rows) |
+| `INTEGRITY_REQUIRE_SIGNED` | `false` | Also drop unsigned/legacy rows (set after backfill) |
 | `PER_AGENT_RATE_LIMIT_PER_MINUTE` | 30 | Per-agent rate limit (minute) |
 | `PER_AGENT_RATE_LIMIT_PER_HOUR` | 500 | Per-agent rate limit (hour) |
 | `AGENT_MEMORY_LIMIT` | 10,000 | Max memories per agent |
