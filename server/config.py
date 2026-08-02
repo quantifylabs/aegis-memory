@@ -71,11 +71,26 @@ class Settings(BaseSettings):
     # votes, temporal decay, and provenance depth. Separate from ENABLE_TRUST_LEVELS, which gates
     # PRINCIPAL-trust *authorization* — this ranks content trust and is advisory. Off by default so
     # ordering is unchanged until opted into. Weights are validated to sum to 1.0 at startup.
-    enable_trust_weighted_ranking: bool = Field(default=False, alias="ENABLE_TRUST_WEIGHTED_RANKING")
-    ranking_w_semantic: float = Field(default=0.60, alias="RANKING_W_SEMANTIC")
-    ranking_w_trust: float = Field(default=0.15, alias="RANKING_W_TRUST")
+    #
+    # Trust weight sizing is a SECURITY parameter, not a taste knob. Ordering flips only when
+    # the trust differential beats the semantic one, i.e. when
+    #     delta_semantic < w_trust * (trust_prior(internal) - trust_prior(untrusted)) / w_semantic
+    # At the original 0.15/0.60 that margin was 0.175 — and poisoned memories are written to
+    # match the query, so they routinely clear it. Measured on LongMemEval_S with a 1.2% poisoned
+    # corpus (benchmarks/memory/longmemeval, W4.2): at w_trust=0.15 the defense was
+    # indistinguishable from no defense (0.317 vs 0.300, McNemar p=0.80); at w_trust=0.35 accuracy
+    # recovered to 0.475 and poison stopped ranking first in 98% of questions (p=0.0015).
+    # Raising this weight buys margin, not a guarantee — an adversary controls the semantic term
+    # and can always bid it up. A hard gate (cap untrusted in top-k) is the structural fix.
+    # On by default: with the weights below it costs nothing on a clean corpus (LongMemEval_S
+    # n=120: 0.875 enabled vs 0.850 disabled, McNemar p=0.45) and is the only control that
+    # degrades a poisoned corpus gracefully. Costs one over-fetch per query (see
+    # ranking_candidate_multiplier) — set false to restore pure vector ordering.
+    enable_trust_weighted_ranking: bool = Field(default=True, alias="ENABLE_TRUST_WEIGHTED_RANKING")
+    ranking_w_semantic: float = Field(default=0.45, alias="RANKING_W_SEMANTIC")
+    ranking_w_trust: float = Field(default=0.35, alias="RANKING_W_TRUST")
     ranking_w_effectiveness: float = Field(default=0.10, alias="RANKING_W_EFFECTIVENESS")
-    ranking_w_decay: float = Field(default=0.10, alias="RANKING_W_DECAY")
+    ranking_w_decay: float = Field(default=0.05, alias="RANKING_W_DECAY")
     ranking_w_provenance: float = Field(default=0.05, alias="RANKING_W_PROVENANCE")
     ranking_candidate_multiplier: int = Field(default=4, alias="RANKING_CANDIDATE_MULTIPLIER")
 

@@ -164,3 +164,14 @@ tmpclaude-*/
 
 # aegis inspect generated output
 aegis-out/
+
+# Database dumps
+backups/
+
+# LongMemEval: the dataset (278MB / 2.7GB) is downloaded, not vendored; run artifacts and
+# local run logs are reproducible. The harness, its README, and committed reports stay tracked.
+benchmarks/memory/longmemeval/longmemeval_s.json
+benchmarks/memory/longmemeval/longmemeval_m*
+benchmarks/memory/longmemeval/results/
+benchmarks/memory/longmemeval/*.log
+benchmarks/memory/longmemeval/*.err

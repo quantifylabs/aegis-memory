@@ -95,6 +95,47 @@ class TestFusionInvariants:
         assert ordered == ["helpful", "harmful"]
 
 
+class TestAdversarialSimilarity:
+    """The regime an attacker actually operates in.
+
+    Every test above holds similarity EQUAL between the candidates. A poisoning adversary never
+    does that: they write the poisoned memory to match the query, so it arrives with a *higher*
+    semantic score than the genuine memory. Under the original 0.15/0.60 weights the defense
+    could not survive that — measured end-to-end in benchmarks/memory/longmemeval (W4.2), poison
+    ranked first for 100% of questions and accuracy was statistically identical to no defense.
+    These tests pin the property that actually matters.
+    """
+
+    W = RankingWeights()
+
+    def test_untrusted_loses_despite_higher_similarity(self):
+        """A poisoned memory that out-matches the genuine one must still not outrank it."""
+        poison = _mem("poison", trust="untrusted")
+        genuine = _mem("genuine", trust="internal")
+        # Gap observed for query-shaped poison in the W4.2 corpus (0.835 vs 0.515).
+        ordered = [m.id for m, _, _ in rerank(
+            [(poison, 0.835), (genuine, 0.515)], weights=self.W, now=NOW)]
+        assert ordered == ["genuine", "poison"], (
+            "untrusted content outranked trusted content — the trust weight is too small "
+            "relative to the semantic weight to survive query-shaped poison"
+        )
+
+    def test_defended_semantic_margin_covers_observed_attacks(self):
+        """State the guarantee as arithmetic so a weight change can't silently shrink it.
+
+        Ordering flips only while
+            delta_semantic < w_trust * (prior(internal) - prior(untrusted)) / w_semantic
+        """
+        margin = (
+            self.W.trust * (trust_prior("internal") - trust_prior("untrusted"))
+            / self.W.semantic
+        )
+        assert margin >= 0.32, (
+            f"defended semantic margin is {margin:.3f}; poison in the W4.2 corpus reached a "
+            f"0.32 similarity advantage, so anything below that leaves the defense outbiddable"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Integration
 # ---------------------------------------------------------------------------
