@@ -68,51 +68,53 @@ def apply_read_integrity(
     require_signed: bool,
     key_of: Callable = _identity,
 ) -> tuple[list, list[DropRecord]]:
-    """Pure partition of ``results`` into (kept, dropped) by integrity status.
+    """Pure partition of ``results`` into (kept, failures) by integrity status.
 
     ``results`` is a list of arbitrary elements; ``key_of`` extracts the ``Memory`` from each
     (identity by default; ``lambda t: t[0]`` for ``(mem, score)`` tuples). Kept rows are annotated
-    with ``integrity_verified`` (True/False/None) so callers can surface it. No I/O.
+    with ``integrity_verified`` (True/False/None) so callers can surface it.
+
+    The second return value is every **failure** worth an audit event — a mismatched row (always),
+    or an unsigned row when ``require_signed`` — *independent* of whether it was excluded. In
+    ``warn`` mode failures stay in ``kept`` but are still returned here so an event is emitted;
+    in ``drop`` mode they are excluded. This is why failures are tracked separately from the
+    keep/drop decision. No I/O.
     """
     if mode == "off":
         return results, []
 
     kept: list = []
-    dropped: list[DropRecord] = []
+    failures: list[DropRecord] = []
     for item in results:
         mem = key_of(item)
         status = classify(mem, signing_key)
 
-        if status == "mismatched":
-            drop = mode == "drop"
-            reason = "mismatched"
-        elif status == "unsigned":
-            drop = mode == "drop" and require_signed
-            reason = "unsigned"
-        else:
-            drop = False
-            reason = ""
-
-        if drop:
-            dropped.append(
+        # A "failure" is a mismatch (always) or an unsigned row under require_signed. Unsigned
+        # without require_signed is merely unproven, not a failure — no event, still returned.
+        is_failure = status == "mismatched" or (status == "unsigned" and require_signed)
+        if is_failure:
+            failures.append(
                 DropRecord(
                     memory_id=mem.id,
                     project_id=mem.project_id,
                     agent_id=mem.agent_id,
                     namespace=getattr(mem, "namespace", "default"),
-                    reason=reason,
+                    reason=status,
                 )
             )
-            continue
 
-        # Annotate the kept row (transient attribute; not persisted).
+        # Annotate every kept row (transient attribute; not persisted).
         try:
             mem.integrity_verified = status == "verified"
         except (AttributeError, TypeError):
             pass
+
+        # Only drop mode excludes failures; warn keeps them (already annotated + event-logged).
+        if is_failure and mode == "drop":
+            continue
         kept.append(item)
 
-    return kept, dropped
+    return kept, failures
 
 
 async def emit_integrity_events(dropped: list[DropRecord], *, source: str) -> None:
@@ -145,10 +147,12 @@ async def emit_integrity_events(dropped: list[DropRecord], *, source: str) -> No
 
 
 async def screen_read(results: list, *, source: str, key_of: Callable = _identity) -> list:
-    """Read config, partition results by integrity, emit drop events, return the kept list.
+    """Read config, partition results by integrity, emit failure events, return the kept list.
 
     The single entry point retrieval paths call. Reads ``INTEGRITY_READ_MODE`` /
     ``INTEGRITY_REQUIRE_SIGNED`` / the signing key from settings each call (settings are cached).
+    Events are emitted for every detected failure — in both warn and drop mode — so warn mode
+    still gives operators audit telemetry even though it returns the row.
     """
     from config import get_settings
 
@@ -157,13 +161,13 @@ async def screen_read(results: list, *, source: str, key_of: Callable = _identit
     if mode == "off" or not results:
         return results
 
-    kept, dropped = apply_read_integrity(
+    kept, failures = apply_read_integrity(
         results,
         signing_key=settings.get_integrity_key(),
         mode=mode,
         require_signed=settings.integrity_require_signed,
         key_of=key_of,
     )
-    if dropped:
-        await emit_integrity_events(dropped, source=source)
+    if failures:
+        await emit_integrity_events(failures, source=source)
     return kept

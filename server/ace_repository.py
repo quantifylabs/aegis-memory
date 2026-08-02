@@ -405,8 +405,12 @@ class ACERepository:
             if effectiveness >= min_effectiveness:
                 filtered.append((memory, score))
 
-        # Return top_k after filtering
-        return filtered[:top_k]
+        # Verify-on-read (W2b): the playbook feeds prompts directly, so it must honor the same
+        # tamper policy as the other retrieval paths, which it bypassed by not going through
+        # MemoryRepository.semantic_search.
+        from read_integrity import screen_read
+        screened = await screen_read(filtered[:top_k], source="playbook", key_of=lambda t: t[0])
+        return screened
 
     # ---------- Session Progress Operations ----------
 
@@ -980,7 +984,9 @@ class ACERepository:
                     continue
             filtered.append((memory, score))
 
-        return filtered[:top_k]
+        # Verify-on-read (W2b): same tamper policy as the other retrieval paths.
+        from read_integrity import screen_read
+        return await screen_read(filtered[:top_k], source="playbook_agent", key_of=lambda t: t[0])
 
     @staticmethod
     async def curate(

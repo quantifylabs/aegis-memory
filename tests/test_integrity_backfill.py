@@ -169,3 +169,45 @@ async def test_consolidation_resigns_the_keeper(monkeypatch):
     # The stored hash must match the NEW content, not the old one.
     assert verify_integrity(keeper, key) is True
     assert keeper.integrity_hash.startswith(V2_PREFIX)
+
+
+@pytest.mark.asyncio
+async def test_consolidation_refuses_tampered_input(monkeypatch):
+    """A tamper-detected input must not be consolidated: re-signing the merge would launder the
+    tampering (the merged keeper would then pass verify-on-read)."""
+    from config import get_settings
+    import consolidation
+    from consolidation import SemanticConsolidator
+    from integrity import sign_memory
+    from models import Memory
+
+    key = get_settings().get_integrity_key()
+
+    good = Memory(
+        id="good", project_id="proj-1", agent_id="agent-1",
+        content="legit content", content_hash="h1", embedding=[0.0] * 1536,
+        scope="agent-private", trust_level="internal", bullet_helpful=5, bullet_harmful=0,
+        namespace="default",
+    )
+    good.integrity_hash = sign_memory(good, key)
+    tampered = Memory(
+        id="tampered", project_id="proj-1", agent_id="agent-1",
+        content="original", content_hash="h2", embedding=[0.0] * 1536,
+        scope="agent-private", trust_level="internal", bullet_helpful=0, bullet_harmful=0,
+        namespace="default",
+    )
+    tampered.integrity_hash = sign_memory(tampered, key)
+    tampered.content = "TAMPERED after signing"  # stored hash no longer matches
+
+    monkeypatch.setattr(consolidation.EventRepository, "create_event", AsyncMock())
+    db = MagicMock()
+    db.flush = AsyncMock()
+
+    consolidator = SemanticConsolidator(similarity_threshold=0.9, llm=None)
+    plan = await consolidator.consolidate_pair(db, memory_a=good, memory_b=tampered, dry_run=False)
+
+    assert plan["applied"] is False
+    assert plan["strategy"] == "skipped_integrity_mismatch"
+    assert "tampered" in plan["tampered_memory_ids"]
+    # The tampered row is left as-is (not re-signed into looking valid).
+    assert verify_integrity(tampered, key) is False

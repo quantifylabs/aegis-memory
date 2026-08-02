@@ -148,6 +148,6 @@ async def query_playbook(body: PlaybookQueryRequest, project_id: str = Depends(c
     query_embedding = await embed_service.embed_single(body.query, db)
     results = await ACERepository.query_playbook(db, query_embedding=query_embedding, project_id=project_id, namespace=body.namespace, requesting_agent_id=acting_agent_id, include_types=body.include_types, top_k=body.top_k, min_effectiveness=body.min_effectiveness, scope_filter=scope_filter)
     elapsed_ms = (time.monotonic() - start) * 1000
-    await EventRepository.create_event(db, project_id=project_id, namespace=body.namespace, agent_id=acting_agent_id, event_type=MemoryEventType.QUERIED.value, event_payload={"source": "playbook", "query": body.query, "result_count": len(results)})
+    await EventRepository.create_event(db, memory_id=None, project_id=project_id, namespace=body.namespace, agent_id=acting_agent_id, event_type=MemoryEventType.QUERIED.value, event_payload={"source": "playbook", "query": body.query, "result_count": len(results)})
     entries = [PlaybookEntry(id=mem.id, content=mem.content, memory_type=mem.memory_type, effectiveness_score=mem.get_effectiveness_score(), bullet_helpful=mem.bullet_helpful, bullet_harmful=mem.bullet_harmful, error_pattern=mem.error_pattern, created_at=mem.created_at) for mem, score in results]
     return PlaybookResponse(entries=entries, query_time_ms=round(elapsed_ms, 2))

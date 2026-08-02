@@ -449,10 +449,21 @@ class MemoryRepository:
         """
         from hybrid_retrieval import HybridRetriever
 
+        _ranking_settings = _get_settings()
+        _rank_on = _ranking_settings.enable_trust_weighted_ranking
+        # Over-fetch when trust-weighted ranking is on, mirroring semantic_search: otherwise
+        # HybridRetriever returns only top_k and the reranker can only permute that window, so a
+        # trusted/effective candidate just below the hybrid top-k could never be promoted.
+        fetch_k = top_k
+        pool = candidate_pool
+        if _rank_on:
+            fetch_k = min(max(top_k * _ranking_settings.ranking_candidate_multiplier, 50), 200)
+            pool = max(candidate_pool, fetch_k)
+
         results = await HybridRetriever.search(
             db, query=query, query_embedding=query_embedding,
             project_id=project_id, namespace=namespace,
-            top_k=top_k, candidate_pool=candidate_pool,
+            top_k=fetch_k, candidate_pool=pool,
         )
 
         # ACL filter (mirror semantic_search behavior).
@@ -471,18 +482,26 @@ class MemoryRepository:
         # events on its own write session rather than this non-committing one.
         results = await screen_read(results, source="hybrid_search", key_of=lambda t: t[0])
 
-        _ranking_settings = _get_settings()
-        if _ranking_settings.enable_trust_weighted_ranking and results:
-            # Trust-weighted ranking (W2c): same fusion as semantic_search.
+        if _rank_on and results:
+            # Trust-weighted ranking (W2c). The hybrid channel's scores are raw RRF values
+            # (~0.01-0.03), not the ~[0,1] cosine similarities ranking.fuse expects, so a 0.60
+            # semantic weight would contribute ~0.02 while trust alone contributes up to 0.15 —
+            # non-semantic priors would dominate. Min-max normalize the RRF scores to [0,1] first
+            # so the semantic weight means the same thing it does on the semantic path.
             from ranking import RankingWeights, rerank as trust_rerank
             weights = RankingWeights.from_settings(_ranking_settings)
             weights.validate()
-            depths = await MemoryRepository._provenance_depths(db, [m.id for m, _ in results])
-            reranked = trust_rerank(results, weights=weights, depths=depths)
+            raw = [s for _, s in results]
+            lo, hi = min(raw), max(raw)
+            span = hi - lo
+            orig = {m.id: s for m, s in results}
+            normalized = [(m, (s - lo) / span if span > 0 else 1.0) for (m, s) in results]
+            depths = await MemoryRepository._provenance_depths(db, [m.id for m, _ in normalized])
+            reranked = trust_rerank(normalized, weights=weights, depths=depths)
             out = []
-            for mem, sem, fused in reranked:
+            for mem, _sem_norm, fused in reranked[:top_k]:
                 mem._ranking_score = fused
-                out.append((mem, sem))
+                out.append((mem, orig[mem.id]))  # keep the original hybrid score in the tuple
             results = out
         elif apply_decay and results:
             # Bugfix: the old formula was score * (effectiveness × decay), which zeroed every
