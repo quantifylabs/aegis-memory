@@ -19,6 +19,7 @@ from uuid import uuid4
 from embedding_service import content_hash
 from models import Memory, MemoryScope, MemorySharedAgent, MemoryType
 from observability import OperationNames, record_operation, record_query_execution, track_latency
+from read_integrity import screen_read
 from sqlalchemy import and_, cast, delete, exists, func, not_, or_, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -342,6 +343,10 @@ class MemoryRepository:
             if score >= min_score:
                 output.append((mem, score))
 
+        # Verify-on-read (W2b): drop tamper-detected rows before they enter the result set,
+        # ahead of decay and telemetry so counts reflect what the caller actually receives.
+        output = await screen_read(output, source="semantic_search", key_of=lambda t: t[0])
+
         # Temporal Decay (v1.9.2): re-rank by semantic_score × decay_factor
         if apply_decay and output:
             reranked = rerank_with_decay(output)
@@ -405,6 +410,10 @@ class MemoryRepository:
                 (m, s) for (m, s) in results
                 if m.scope == MemoryScope.GLOBAL.value
             ]
+
+        # Verify-on-read (W2b). This route runs on get_read_db, so screen_read emits its drop
+        # events on its own write session rather than this non-committing one.
+        results = await screen_read(results, source="hybrid_search", key_of=lambda t: t[0])
 
         if apply_decay and results:
             now = datetime.now(timezone.utc)
@@ -632,7 +641,10 @@ class MemoryRepository:
             with track_latency(OperationNames.MEMORY_GET_HANDOFF):
                 result = await db.execute(stmt)
             record_operation(OperationNames.MEMORY_GET_HANDOFF, "success")
-            return [(mem, score) for mem, score in result.all()]
+            results = [(mem, score) for mem, score in result.all()]
+            # Verify-on-read (W2b): a handoff copies mem.content into the successor's key_facts,
+            # so a tampered memory here is a direct delivery vector -- screen before it leaves.
+            return await screen_read(results, source="handoff", key_of=lambda t: t[0])
         except Exception:
             record_operation(OperationNames.MEMORY_GET_HANDOFF, "error")
             raise
@@ -670,7 +682,7 @@ class MemoryRepository:
             .limit(limit)
         )
         result = await db.execute(stmt)
-        return list(result.scalars().all())
+        return await screen_read(list(result.scalars().all()), source="session_timeline")
 
     @staticmethod
     async def get_entity_facts(
@@ -702,7 +714,7 @@ class MemoryRepository:
             .limit(limit)
         )
         result = await db.execute(stmt)
-        return list(result.scalars().all())
+        return await screen_read(list(result.scalars().all()), source="entity_facts")
 
     # -------------------------------------------------------------------------
     # Temporal Decay (v1.9.2)

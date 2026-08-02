@@ -144,9 +144,13 @@ class ContextBundleService:
                 )
                 mem_budget_left = budgets["memories"]
                 for mem, score in mem_results:
-                    mok = True
-                    if mem.integrity_hash:
-                        mok = verify_integrity(mem, settings.get_integrity_key())
+                    # semantic_search already applied verify-on-read: in drop mode tampered
+                    # rows never reach here, and each kept row carries an integrity_verified
+                    # annotation. Fall back to a direct verify only when the mode is off (no
+                    # annotation was set) so the bundle's integrity_all stays meaningful.
+                    mok = getattr(mem, "integrity_verified", None)
+                    if mok is None:
+                        mok = verify_integrity(mem, settings.get_integrity_key()) if mem.integrity_hash else True
                     integrity_all = integrity_all and mok
                     mt = _est_tokens(mem.content)
                     if mt > mem_budget_left:

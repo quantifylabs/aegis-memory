@@ -90,6 +90,8 @@ class SecurityConfigResponse(BaseModel):
     content_policy_secrets: str
     content_policy_injection: str
     enable_integrity_check: bool
+    integrity_read_mode: str = "off"
+    integrity_require_signed: bool = False
     per_agent_rate_limit_per_minute: int
     per_agent_rate_limit_per_hour: int
     agent_memory_limit: int
@@ -248,6 +250,8 @@ async def get_security_config(auth: AuthContext = Depends(require_admin)):
         content_policy_secrets=settings.content_policy_secrets,
         content_policy_injection=settings.content_policy_injection,
         enable_integrity_check=settings.enable_integrity_check,
+        integrity_read_mode=settings.integrity_read_mode,
+        integrity_require_signed=settings.integrity_require_signed,
         per_agent_rate_limit_per_minute=settings.per_agent_rate_limit_per_minute,
         per_agent_rate_limit_per_hour=settings.per_agent_rate_limit_per_hour,
         agent_memory_limit=settings.agent_memory_limit,

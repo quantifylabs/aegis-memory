@@ -125,6 +125,33 @@ POST /security/verify/{memory_id}
 
 Returns whether the stored hash matches the recomputed hash. Legacy rows without hashes return `has_hash: false`.
 
+### Verify on read
+
+Signing on write only helps if the hash is checked on the way back out. Every retrieval path —
+`/memories/query`, `/memories/hybrid_query`, `GET /memories/{id}`, `/memories/handoff`, the typed
+timeline/entity reads, and the context bundle — recomputes the HMAC and acts on the result
+according to `INTEGRITY_READ_MODE`:
+
+| Mode | Mismatched hash (tampered) | Unsigned / legacy row |
+|------|----------------------------|-----------------------|
+| `off` | returned | returned |
+| `warn` | returned, `integrity_verified: false`, event emitted | returned, `integrity_verified: false` |
+| `drop` (default) | **excluded**, `INTEGRITY_FAILED` event emitted | returned (unless `INTEGRITY_REQUIRE_SIGNED=true`) |
+
+A **mismatch** is an active tamper signal — a row whose content, scope, or trust was edited out
+from under its signature — so `drop` excludes it and it never reaches a prompt. An **unsigned** row
+is merely un-upgraded, so it is kept until you opt in with `INTEGRITY_REQUIRE_SIGNED=true`. That
+split makes `drop` safe to run before the backfill; the hardened end state, after
+`scripts/backfill_integrity.py` has signed the corpus, is `INTEGRITY_READ_MODE=drop` +
+`INTEGRITY_REQUIRE_SIGNED=true`.
+
+Drops are recorded as `INTEGRITY_FAILED` in the security audit log (`GET /security/audit`),
+including on the replica-safe read routes — the event is committed on a dedicated write session.
+
+`POST /memories/export` is the deliberate exception: it annotates each row with an
+`integrity_status` field and never drops, because a backup should show which rows are tampered,
+not silently omit them.
+
 ## Agent Trust Hierarchy
 
 Four trust levels following OWASP recommendations:
@@ -249,6 +276,8 @@ config = client.get_security_config()
 | `CONTENT_POLICY_SECRETS` | `reject` | Action for secret detections |
 | `CONTENT_POLICY_INJECTION` | `flag` | Action for injection detections |
 | `ENABLE_INTEGRITY_CHECK` | `true` | Enable HMAC signing |
+| `INTEGRITY_READ_MODE` | `drop` | Verify-on-read: `off` / `warn` / `drop` (drop tampered rows) |
+| `INTEGRITY_REQUIRE_SIGNED` | `false` | Also drop unsigned/legacy rows (set after backfill) |
 | `PER_AGENT_RATE_LIMIT_PER_MINUTE` | 30 | Per-agent rate limit (minute) |
 | `PER_AGENT_RATE_LIMIT_PER_HOUR` | 500 | Per-agent rate limit (hour) |
 | `AGENT_MEMORY_LIMIT` | 10,000 | Max memories per agent |

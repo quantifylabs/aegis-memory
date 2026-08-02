@@ -27,6 +27,7 @@ from temporal_decay import compute_relevance_score
 from config import get_settings
 from content_security import ContentSecurityScanner, InjectionClassifier
 from integrity import compute_integrity_hash_v2
+from read_integrity import classify, screen_read
 from trust_levels import VALID_TRUST_LEVELS, resolve_trust_level
 
 router = APIRouter()
@@ -151,6 +152,8 @@ class MemoryOut(BaseModel):
     relevance_score: float | None = None
     content_flags: list[str] = []
     trust_level: str = "internal"
+    # Verify-on-read (W2b): True/False when a mode is active, None when integrity checking is off.
+    integrity_verified: bool | None = None
 
     class Config:
         from_attributes = True
@@ -199,6 +202,7 @@ def _mem_to_out(mem: Memory, score: float | None = None) -> MemoryOut:
         relevance_score=compute_relevance_score(mem),
         content_flags=mem.content_flags or [],
         trust_level=mem.trust_level or "internal",
+        integrity_verified=getattr(mem, "integrity_verified", None),
     )
 
 
@@ -446,7 +450,13 @@ async def get_memory(memory_id: str, project_id: str = Depends(check_rate_limit)
     # Project scoping alone is not the agent boundary — a bound key may only read what its
     # scope allows.
     authorize_read(auth, mem, enforce_principal_trust=_settings.enable_trust_levels)
-    return _mem_to_out(mem)
+    # Verify-on-read (W2b). Screened at the route, not in get_by_id, because get_by_id also
+    # serves mutation and /security/verify, which must still fetch a tampered row. In drop mode
+    # a tampered memory reads as not-found (and emits an event); in warn mode it is annotated.
+    kept = await screen_read([mem], source="get_memory")
+    if not kept:
+        raise HTTPException(status_code=404, detail=f"Memory not found: {memory_id}")
+    return _mem_to_out(kept[0])
 
 
 @router.delete("/{memory_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -599,12 +609,16 @@ async def export_memories(body: ExportRequest, project_id: str = Depends(check_r
         conditions.append(Memory.agent_id == body.agent_id)
     base_stmt = select(Memory).where(and_(*conditions)).order_by(Memory.created_at, Memory.id)
     namespaces, agents = set(), set()
+    _integrity_key = _settings.get_integrity_key()
 
     def serialize(mem):
         namespaces.add(mem.namespace)
         if mem.agent_id:
             agents.add(mem.agent_id)
-        data = {"id": mem.id, "content": mem.content, "user_id": mem.user_id, "agent_id": mem.agent_id, "namespace": mem.namespace, "scope": mem.scope, "metadata": mem.metadata_json or {}, "memory_type": mem.memory_type, "created_at": mem.created_at.isoformat(), "updated_at": mem.updated_at.isoformat() if mem.updated_at else None, "bullet_helpful": mem.bullet_helpful, "bullet_harmful": mem.bullet_harmful}
+        # Export is an audit/backup tool, so it annotates integrity status rather than dropping:
+        # an operator taking a backup should see which rows are tampered/unsigned, not have them
+        # silently vanish from the archive.
+        data = {"id": mem.id, "content": mem.content, "user_id": mem.user_id, "agent_id": mem.agent_id, "namespace": mem.namespace, "scope": mem.scope, "metadata": mem.metadata_json or {}, "memory_type": mem.memory_type, "created_at": mem.created_at.isoformat(), "updated_at": mem.updated_at.isoformat() if mem.updated_at else None, "bullet_helpful": mem.bullet_helpful, "bullet_harmful": mem.bullet_harmful, "integrity_status": classify(mem, _integrity_key)}
         if body.include_embeddings:
             data["embedding"] = list(mem.embedding) if mem.embedding else None
         return data

@@ -108,6 +108,12 @@ class Settings(BaseSettings):
     injection_classifier_confidence_threshold: float = Field(default=0.7, alias="INJECTION_CLASSIFIER_CONFIDENCE_THRESHOLD")
 
     enable_integrity_check: bool = Field(default=True, alias="ENABLE_INTEGRITY_CHECK")
+    # Verify-on-read (W2b). "off" = return everything (pre-W2b behavior); "warn" = annotate
+    # integrity_verified and emit an event but return the row; "drop" = exclude a row whose hash
+    # MISMATCHES and emit an event. Unsigned/legacy rows are dropped only when
+    # integrity_require_signed is on, so drop is safe before the backfill has run.
+    integrity_read_mode: str = Field(default="drop", alias="INTEGRITY_READ_MODE")
+    integrity_require_signed: bool = Field(default=False, alias="INTEGRITY_REQUIRE_SIGNED")
     per_agent_rate_limit_per_minute: int = Field(default=30, alias="PER_AGENT_RATE_LIMIT_PER_MINUTE")
     per_agent_rate_limit_per_hour: int = Field(default=500, alias="PER_AGENT_RATE_LIMIT_PER_HOUR")
     agent_memory_limit: int = Field(default=10_000, alias="AGENT_MEMORY_LIMIT")
