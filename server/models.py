@@ -163,6 +163,12 @@ class MemoryEventType(str, Enum):
     EDGE_CREATED = "edge_created"
     EDGE_RESOLVED = "edge_resolved"
     MEMORIES_CONSOLIDATED = "memories_consolidated"
+    # Provenance (v3 / W2a): promotion history is recorded as events, not by mutating the
+    # immutable provenance record.
+    SCOPE_CHANGED = "scope_changed"
+    TRUST_CHANGED = "trust_changed"
+    PROMOTED = "promoted"
+    DEDUPLICATED = "deduplicated"
 
 
 class Memory(Base):
@@ -506,6 +512,54 @@ class MemoryEvent(Base):
         Index('ix_memory_events_memory_created', 'memory_id', 'created_at'),
         Index('ix_memory_events_project_task', 'project_id', 'task_id'),
         Index('ix_memory_events_project_retrieval', 'project_id', 'retrieval_event_id'),
+    )
+
+
+class MemoryProvenance(Base):
+    """Immutable, 1:1 origin record for a memory (v3 / W2a).
+
+    Before this, origin was scattered across ``metadata_json``, ``derived_from_agents``,
+    ``trust_level`` and the event log, and the full screening verdict was thrown away after its
+    ``flags`` were copied onto the memory. This promotes provenance to a first-class, HMAC-signed
+    record: which channel produced the memory, what untrusted inputs tainted it, the exact policy
+    verdict and version that admitted it, the producing run/interaction, and how deep in a
+    derivation chain it sits. It is written once by ``MemoryRepository.add`` and never updated —
+    promotion history lives in the event log (SCOPE_CHANGED / TRUST_CHANGED / PROMOTED).
+    """
+    __tablename__ = "memory_provenance"
+
+    id = Column(String(32), primary_key=True)
+    memory_id = Column(String(32), ForeignKey("memories.id", ondelete="CASCADE"), nullable=False, unique=True)
+    project_id = Column(String(64), nullable=False)
+
+    # Origin
+    origin_channel = Column(String(32), nullable=False)   # registry value, e.g. "memories_add"
+    origin_kind = Column(String(16), nullable=False)       # user|tool|web|agent|derived|system
+    producing_agent_id = Column(String(64), nullable=True)  # effective agent
+    acting_agent_id = Column(String(64), nullable=True)     # agent named by the request
+    principal = Column(String(64), nullable=True)           # API key id / "unbound"
+
+    # Causal links
+    source_run_id = Column(String(64), nullable=True)
+    source_interaction_id = Column(String(32), nullable=True)
+    source_trajectory_id = Column(String(64), nullable=True)
+    parent_memory_ids = Column(JSON, nullable=False, default=list)  # immediate parents only
+    provenance_depth = Column(Integer, nullable=False, default=0)   # 0 = direct external write
+
+    # The verdict/policy that admitted this content
+    taint_json = Column(JSON, nullable=False, default=dict)          # trust label + detections
+    policy_verdict_json = Column(JSON, nullable=False, default=dict)  # full verdict snapshot
+    policy_version = Column(String(16), nullable=True)
+    admitted_trust_level = Column(String(16), nullable=True)
+    admitted_scope = Column(String(16), nullable=True)
+    scope_inferred = Column(Boolean, nullable=False, default=False)
+
+    record_hmac = Column(String(80), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        Index('ix_memory_provenance_project', 'project_id'),
+        Index('ix_memory_provenance_channel', 'project_id', 'origin_channel'),
     )
 
 

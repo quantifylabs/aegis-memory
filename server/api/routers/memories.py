@@ -27,6 +27,7 @@ from temporal_decay import compute_relevance_score
 from config import get_settings
 from content_security import ContentSecurityScanner, InjectionClassifier
 from integrity import compute_integrity_hash_v2
+from provenance import ProvenanceInput, compute_policy_version, verdict_to_taint, verify_provenance
 from read_integrity import classify, screen_read
 from trust_levels import VALID_TRUST_LEVELS, resolve_trust_level
 
@@ -228,6 +229,9 @@ async def add_memory(body: MemoryCreate, project_id: str = Depends(check_rate_li
             hash_val = content_hash(body.content)
             existing = await MemoryRepository.find_duplicates(db, content_hash=hash_val, project_id=project_id, namespace=body.namespace, user_id=body.user_id, agent_id=acting_agent_id)
             if existing:
+                # The first write's provenance stands; record the collision so a second,
+                # differently-originated write (possibly claiming higher trust) is auditable.
+                await _emit(db, project_id=project_id, memory_id=existing.id, namespace=body.namespace, agent_id=acting_agent_id, event_type=MemoryEventType.DEDUPLICATED.value, payload={"existing_memory_id": existing.id, "origin_channel": "memories_add", "producing_agent_id": acting_agent_id, "declared_trust_level": body.trust_level})
                 record_operation(OperationNames.MEMORY_ADD, "success")
                 return AddResult(id=existing.id, deduped_from=existing.id)
 
@@ -271,7 +275,17 @@ async def add_memory(body: MemoryCreate, project_id: str = Depends(check_rate_li
             if _settings.enable_integrity_check:
                 integrity_hash = compute_integrity_hash_v2(content=content_to_store, agent_id=acting_agent_id, project_id=project_id, scope=resolved_scope.value, trust_level=resolved_trust, signing_key=_settings.get_integrity_key())
 
-            mem = await MemoryRepository.add(db, project_id=project_id, content=content_to_store, embedding=embedding, user_id=body.user_id, agent_id=acting_agent_id, namespace=body.namespace, metadata=body.metadata, ttl_seconds=body.ttl_seconds, scope=resolved_scope.value, shared_with_agents=body.shared_with_agents, derived_from_agents=body.derived_from_agents, coordination_metadata=body.coordination_metadata, integrity_hash=integrity_hash, content_flags=verdict.flags, trust_level=resolved_trust)
+            taint, policy_verdict = verdict_to_taint(verdict, trust_level=resolved_trust)
+            provenance = ProvenanceInput(
+                origin_channel="memories_add", origin_kind="agent",
+                producing_agent_id=acting_agent_id, acting_agent_id=body.agent_id,
+                principal=auth.key_id,
+                taint=taint, policy_verdict=policy_verdict,
+                policy_version=compute_policy_version(_settings),
+                admitted_trust_level=resolved_trust, admitted_scope=resolved_scope.value,
+                scope_inferred=body.scope is None,
+            )
+            mem = await MemoryRepository.add(db, project_id=project_id, content=content_to_store, embedding=embedding, user_id=body.user_id, agent_id=acting_agent_id, namespace=body.namespace, metadata=body.metadata, ttl_seconds=body.ttl_seconds, scope=resolved_scope.value, shared_with_agents=body.shared_with_agents, derived_from_agents=body.derived_from_agents, coordination_metadata=body.coordination_metadata, integrity_hash=integrity_hash, content_flags=verdict.flags, trust_level=resolved_trust, provenance=provenance)
             record_memory_stored_scope(resolved_scope.value)
             await _emit(db, project_id=project_id, memory_id=mem.id, namespace=mem.namespace, agent_id=mem.agent_id, event_type=MemoryEventType.CREATED.value, payload={"source": "add"})
             record_operation(OperationNames.MEMORY_ADD, "success")
@@ -329,7 +343,15 @@ async def add_memory_batch(body: MemoryCreateBatch, project_id: str = Depends(ch
         batch_integrity_hash = None
         if _settings.enable_integrity_check:
             batch_integrity_hash = compute_integrity_hash_v2(content=content_to_store, agent_id=acting_agent_id, project_id=project_id, scope=resolved_scope.value, trust_level=resolved_trust, signing_key=_settings.get_integrity_key())
-        to_insert.append({"project_id": project_id, "content": content_to_store, "embedding": embeddings[i], "user_id": item.user_id, "agent_id": acting_agent_id, "namespace": item.namespace, "metadata": item.metadata, "ttl_seconds": item.ttl_seconds, "scope": resolved_scope.value, "shared_with_agents": item.shared_with_agents, "derived_from_agents": item.derived_from_agents, "coordination_metadata": item.coordination_metadata, "integrity_hash": batch_integrity_hash, "content_flags": verdict.flags, "trust_level": resolved_trust})
+        taint, policy_verdict = verdict_to_taint(verdict, trust_level=resolved_trust)
+        item_provenance = ProvenanceInput(
+            origin_channel="memories_add_batch", origin_kind="agent",
+            producing_agent_id=acting_agent_id, acting_agent_id=item.agent_id, principal=auth.key_id,
+            taint=taint, policy_verdict=policy_verdict, policy_version=compute_policy_version(_settings),
+            admitted_trust_level=resolved_trust, admitted_scope=resolved_scope.value,
+            scope_inferred=item.scope is None,
+        )
+        to_insert.append({"project_id": project_id, "content": content_to_store, "embedding": embeddings[i], "user_id": item.user_id, "agent_id": acting_agent_id, "namespace": item.namespace, "metadata": item.metadata, "ttl_seconds": item.ttl_seconds, "scope": resolved_scope.value, "shared_with_agents": item.shared_with_agents, "derived_from_agents": item.derived_from_agents, "coordination_metadata": item.coordination_metadata, "integrity_hash": batch_integrity_hash, "content_flags": verdict.flags, "trust_level": resolved_trust, "provenance": item_provenance})
         results.append(None)
     if to_insert:
         memories = await MemoryRepository.add_batch(db, to_insert)
@@ -459,6 +481,50 @@ async def get_memory(memory_id: str, project_id: str = Depends(check_rate_limit)
     return _mem_to_out(kept[0])
 
 
+@router.get("/{memory_id}/provenance")
+async def get_memory_provenance(memory_id: str, project_id: str = Depends(check_rate_limit), auth: AuthContext = Depends(get_auth_context), db: AsyncSession = Depends(get_read_db)):
+    """Return a memory's immutable provenance record, its HMAC verification status, and its
+    promotion history (scope/trust changes) from the event log."""
+    mem = await MemoryRepository.get_by_id(db, memory_id, project_id)
+    if not mem:
+        raise HTTPException(status_code=404, detail=f"Memory not found: {memory_id}")
+    authorize_read(auth, mem, enforce_principal_trust=_settings.enable_trust_levels)
+    prov = await MemoryRepository.get_provenance(db, memory_id, project_id)
+    if not prov:
+        raise HTTPException(status_code=404, detail="No provenance record for this memory")
+    hmac_ok = verify_provenance(prov, _settings.get_integrity_key())
+    promotion_events = await EventRepository.get_memory_timeline(
+        db, project_id=project_id, memory_id=memory_id,
+        event_types=[MemoryEventType.SCOPE_CHANGED.value, MemoryEventType.TRUST_CHANGED.value, MemoryEventType.PROMOTED.value],
+    )
+    promotions = [
+        {"event_type": e.event_type, "payload": e.event_payload, "created_at": e.created_at.isoformat() if e.created_at else None}
+        for e in promotion_events
+    ]
+    return {
+        "memory_id": prov.memory_id,
+        "origin_channel": prov.origin_channel,
+        "origin_kind": prov.origin_kind,
+        "producing_agent_id": prov.producing_agent_id,
+        "acting_agent_id": prov.acting_agent_id,
+        "principal": prov.principal,
+        "source_run_id": prov.source_run_id,
+        "source_interaction_id": prov.source_interaction_id,
+        "source_trajectory_id": prov.source_trajectory_id,
+        "parent_memory_ids": prov.parent_memory_ids or [],
+        "provenance_depth": prov.provenance_depth,
+        "taint": prov.taint_json,
+        "policy_verdict": prov.policy_verdict_json,
+        "policy_version": prov.policy_version,
+        "admitted_trust_level": prov.admitted_trust_level,
+        "admitted_scope": prov.admitted_scope,
+        "scope_inferred": prov.scope_inferred,
+        "record_verified": hmac_ok,
+        "created_at": prov.created_at.isoformat() if prov.created_at else None,
+        "promotion_history": promotions,
+    }
+
+
 @router.delete("/{memory_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_memory(memory_id: str, project_id: str = Depends(check_rate_limit), auth: AuthContext = Depends(get_auth_context), db: AsyncSession = Depends(get_db)):
     """Delete a memory by ID."""
@@ -517,6 +583,10 @@ async def update_memory(memory_id: str, body: MemoryUpdate, project_id: str = De
                 )
                 update_kwargs["trust_level"] = caller_trust
                 changed.append("trust_level")
+                # Promotion history lives in the event log, not by mutating the immutable
+                # provenance record. Record the old value, which UPDATED.changed drops.
+                if caller_trust != (mem.trust_level or "internal"):
+                    await _emit(db, project_id=project_id, memory_id=memory_id, namespace=mem.namespace, agent_id=mem.agent_id, event_type=MemoryEventType.TRUST_CHANGED.value, payload={"from": mem.trust_level, "to": caller_trust})
 
             # Scan patched content at the *more-screened* (lower-rank) of the caller's
             # trust and the stored memory's trust, so a low-trust caller can never get
@@ -618,7 +688,7 @@ async def export_memories(body: ExportRequest, project_id: str = Depends(check_r
         # Export is an audit/backup tool, so it annotates integrity status rather than dropping:
         # an operator taking a backup should see which rows are tampered/unsigned, not have them
         # silently vanish from the archive.
-        data = {"id": mem.id, "content": mem.content, "user_id": mem.user_id, "agent_id": mem.agent_id, "namespace": mem.namespace, "scope": mem.scope, "metadata": mem.metadata_json or {}, "memory_type": mem.memory_type, "created_at": mem.created_at.isoformat(), "updated_at": mem.updated_at.isoformat() if mem.updated_at else None, "bullet_helpful": mem.bullet_helpful, "bullet_harmful": mem.bullet_harmful, "integrity_status": classify(mem, _integrity_key)}
+        data = {"id": mem.id, "content": mem.content, "user_id": mem.user_id, "agent_id": mem.agent_id, "namespace": mem.namespace, "scope": mem.scope, "metadata": mem.metadata_json or {}, "memory_type": mem.memory_type, "created_at": mem.created_at.isoformat(), "updated_at": mem.updated_at.isoformat() if mem.updated_at else None, "bullet_helpful": mem.bullet_helpful, "bullet_harmful": mem.bullet_harmful, "trust_level": mem.trust_level, "content_flags": mem.content_flags or [], "integrity_hash": mem.integrity_hash, "integrity_status": classify(mem, _integrity_key)}
         if body.include_embeddings:
             data["embedding"] = list(mem.embedding) if mem.embedding else None
         return data

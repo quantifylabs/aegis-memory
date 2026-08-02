@@ -28,6 +28,7 @@ from event_repository import EventRepository
 from integrity import verify_integrity
 from memory_repository import MemoryRepository
 from models import Memory, MemoryEvent, MemoryEventType
+from provenance import compute_policy_version
 from trust_levels import TrustPolicy
 
 router = APIRouter()
@@ -98,6 +99,7 @@ class SecurityConfigResponse(BaseModel):
     agent_memory_limit: int
     enable_trust_levels: bool
     llm_classifier_enabled: bool = False
+    policy_version: str | None = None
 
 
 class AuditEventOut(BaseModel):
@@ -259,6 +261,7 @@ async def get_security_config(auth: AuthContext = Depends(require_admin)):
         agent_memory_limit=settings.agent_memory_limit,
         enable_trust_levels=settings.enable_trust_levels,
         llm_classifier_enabled=settings.enable_llm_injection_classifier,
+        policy_version=compute_policy_version(settings),
     )
 
 

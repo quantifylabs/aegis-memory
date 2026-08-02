@@ -19,6 +19,11 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+# Bumped whenever the detection rules below change; folded into the provenance policy_version so a
+# memory records which generation of the scanner admitted it. Kept here (not in config) so it moves
+# with the rules and stays byte-identical across the server/wheel copies.
+SCANNER_RULES_VERSION = "1"
+
 logger = logging.getLogger(__name__)
 
 

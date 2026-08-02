@@ -159,6 +159,32 @@ including on the replica-safe read routes — the event is committed on a dedica
 `integrity_status` field and never drops, because a backup should show which rows are tampered,
 not silently omit them.
 
+## Provenance
+
+Every memory carries an immutable, HMAC-signed **provenance record** (`memory_provenance`, 1:1 with
+the memory) written in the same transaction as the memory itself. It captures where the memory came
+from — origin channel and kind, the producing agent and API key, the source run/interaction, and
+its depth in a derivation chain — and, crucially, *how it was admitted*: the full content-security
+verdict, the taint set (trust label + the detections that fired), and a `policy_version` hash over
+the policy configuration and scanner-rules version in effect at the time.
+
+The record is signed with a domain-separated HMAC (distinct from the content signature, so one can
+never be replayed as the other) and is **never mutated**. Promotions — a scope or trust relabel —
+are recorded as `SCOPE_CHANGED` / `TRUST_CHANGED` events in the audit log rather than by editing the
+record, so the origin is a fixed fact and the history is an append-only trail.
+
+Every write channel populates it through one choke point (`MemoryRepository.add`); a source-derived
+test fails CI if a new write path forgets to. A deduplicated write is recorded as a `DEDUPLICATED`
+event so a second, differently-originated write of the same content stays auditable while the first
+write's provenance stands.
+
+```bash
+# Inspect a memory's origin, HMAC status, and promotion history
+GET /memories/{memory_id}/provenance
+```
+
+The active `policy_version` is also surfaced by `GET /security/config`.
+
 ## Agent Trust Hierarchy
 
 Four trust levels following OWASP recommendations:

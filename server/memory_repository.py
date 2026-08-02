@@ -19,11 +19,27 @@ from uuid import uuid4
 from embedding_service import content_hash
 from models import Memory, MemoryScope, MemorySharedAgent, MemoryType
 from observability import OperationNames, record_operation, record_query_execution, track_latency
+from provenance import ProvenanceInput, build_provenance_row
 from read_integrity import screen_read
 from sqlalchemy import and_, cast, delete, exists, func, not_, or_, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from temporal_decay import compute_relevance_score, rerank_with_decay
+
+
+def _persist_provenance(db, mem, provenance) -> None:
+    """Write a memory's immutable provenance row. Synthesizes an 'unattributed' record when a
+    caller supplies none, so no memory is ever left without an origin record."""
+    from config import get_settings
+
+    if provenance is None:
+        provenance = ProvenanceInput(origin_channel="unattributed", origin_kind="agent")
+        record_operation(OperationNames.MEMORY_ADD, "unattributed_provenance")
+    signing_key = get_settings().get_integrity_key()
+    row = build_provenance_row(
+        memory_id=mem.id, project_id=mem.project_id, prov=provenance, signing_key=signing_key,
+    )
+    db.add(row)
 
 
 class MemoryRepository:
@@ -64,8 +80,15 @@ class MemoryRepository:
         integrity_hash: str | None = None,       # Content Security
         content_flags: list[str] | None = None,  # Content Security
         trust_level: str = "internal",           # Content Security
+        provenance=None,                          # Provenance (W2a): ProvenanceInput | None
     ) -> Memory:
-        """Add a single memory."""
+        """Add a single memory.
+
+        ``provenance`` is the choke point for W2a: when a ProvenanceInput is supplied, an immutable
+        HMAC-signed MemoryProvenance row is written in the same flush. When it is omitted (a
+        third-party/legacy caller), an "unattributed" record is synthesized and a metric recorded,
+        so a memory is never left with no origin record at all.
+        """
         memory_id = uuid4().hex
 
         # Compute expiration time upfront (avoids runtime TTL checks)
@@ -105,6 +128,9 @@ class MemoryRepository:
             with track_latency(OperationNames.MEMORY_ADD):
                 db.add(mem)
                 await db.flush()
+
+                # Provenance (W2a): write the immutable origin record in the same flush.
+                _persist_provenance(db, mem, provenance)
 
                 # Dual-write: populate join table for ACL
                 if shared_with_agents:
@@ -170,6 +196,11 @@ class MemoryRepository:
         try:
             with track_latency(OperationNames.MEMORY_ADD_BATCH):
                 db.add_all(objs)
+                await db.flush()
+
+                # Provenance (W2a): one immutable record per inserted memory.
+                for i, obj in enumerate(objs):
+                    _persist_provenance(db, obj, memories[i].get("provenance"))
                 await db.flush()
 
                 # Dual-write: populate join table for ACL
@@ -467,6 +498,17 @@ class MemoryRepository:
         except Exception:
             record_operation(OperationNames.MEMORY_FIND_DUPLICATE, "error")
             raise
+
+    @staticmethod
+    async def get_provenance(db: AsyncSession, memory_id: str, project_id: str):
+        """Fetch the immutable provenance row for a memory (or None)."""
+        from models import MemoryProvenance
+        stmt = select(MemoryProvenance).where(
+            MemoryProvenance.memory_id == memory_id,
+            MemoryProvenance.project_id == project_id,
+        )
+        result = await db.execute(stmt)
+        return result.scalar_one_or_none()
 
     @staticmethod
     async def get_by_id(

@@ -18,6 +18,7 @@ from event_repository import EventRepository
 from fastapi import APIRouter, Depends, HTTPException
 from integrity import compute_integrity_hash_v2
 from memory_authz import authorize_write, effective_agent_id, read_scope_restriction
+from provenance import ProvenanceInput, compute_policy_version, verdict_to_taint
 from models import MemoryEventType, MemoryScope, MemoryType
 from observability import OperationNames, record_operation, track_latency
 from pydantic import BaseModel, Field
@@ -120,7 +121,16 @@ async def create_reflection(body: ReflectionCreate, project_id: str = Depends(ch
     if _settings.enable_integrity_check:
         integrity_hash = compute_integrity_hash_v2(content=content_to_store, agent_id=acting_agent_id, project_id=project_id, scope=resolved_scope.value, trust_level=resolved_trust, signing_key=_settings.get_integrity_key())
 
-    mem = await ACERepository.create_reflection(db, project_id=project_id, content=content_to_store, embedding=embedding, agent_id=acting_agent_id, user_id=body.user_id, namespace=body.namespace, scope=resolved_scope.value, metadata=metadata, source_trajectory_id=body.source_trajectory_id, error_pattern=body.error_pattern, trust_level=resolved_trust, content_flags=verdict.flags, integrity_hash=integrity_hash)
+    taint, policy_verdict = verdict_to_taint(verdict, trust_level=resolved_trust)
+    provenance = ProvenanceInput(
+        origin_channel="ace_reflection", origin_kind="derived",
+        producing_agent_id=acting_agent_id, acting_agent_id=body.agent_id, principal=auth.key_id,
+        source_trajectory_id=body.source_trajectory_id,
+        taint=taint, policy_verdict=policy_verdict, policy_version=compute_policy_version(_settings),
+        admitted_trust_level=resolved_trust, admitted_scope=resolved_scope.value,
+        scope_inferred=body.scope is None,
+    )
+    mem = await ACERepository.create_reflection(db, project_id=project_id, content=content_to_store, embedding=embedding, agent_id=acting_agent_id, user_id=body.user_id, namespace=body.namespace, scope=resolved_scope.value, metadata=metadata, source_trajectory_id=body.source_trajectory_id, error_pattern=body.error_pattern, trust_level=resolved_trust, content_flags=verdict.flags, integrity_hash=integrity_hash, provenance=provenance)
     return ReflectionResponse(id=mem.id, memory_type=mem.memory_type, scope=mem.scope, effectiveness_score=mem.get_effectiveness_score())
 
 

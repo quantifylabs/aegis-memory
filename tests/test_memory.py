@@ -364,6 +364,9 @@ class TestExportMemories:
             bullet_helpful=0,
             bullet_harmful=0,
             embedding=[0.1, 0.2],
+            trust_level="internal",
+            content_flags=[],
+            integrity_hash=None,
         )
 
     @pytest.mark.asyncio

@@ -499,6 +499,31 @@ class TestRouteWiring:
             "these routers write to memory without the full gate set: " + "; ".join(offenders)
         )
 
+    def test_every_router_that_writes_memories_records_provenance(self):
+        """W2a choke point: a write path must supply a ProvenanceInput, or the memory lands with
+        only a synthesized 'unattributed' origin record. Source-derived like the gate sweep, so a
+        new writer that forgets provenance fails here on the day it is added."""
+        import inspect
+        import pkgutil
+        import importlib
+        from api import routers as routers_pkg
+
+        write_sinks = ("MemoryRepository.add(", "ACERepository.create_reflection(")
+        offenders = []
+        for mod_info in pkgutil.iter_modules(routers_pkg.__path__):
+            mod = importlib.import_module(f"api.routers.{mod_info.name}")
+            try:
+                src = inspect.getsource(mod)
+            except OSError:
+                continue
+            if not any(sink in src for sink in write_sinks):
+                continue
+            if "ProvenanceInput(" not in src:
+                offenders.append(f"{mod_info.name}.py")
+        assert not offenders, (
+            "these write routers do not construct a ProvenanceInput: " + "; ".join(offenders)
+        )
+
     def test_every_router_that_touches_the_repository_authorizes_an_identity(self):
         """The read-side generalization of the ace_delta bug.
 

@@ -26,6 +26,7 @@ from api.dependencies.database import get_db, get_read_db
 from config import get_settings
 from content_security import ContentSecurityScanner
 from integrity import compute_integrity_hash_v2
+from provenance import ProvenanceInput, compute_policy_version, verdict_to_taint
 from fastapi import HTTPException
 from trust_levels import VALID_TRUST_LEVELS, resolve_trust_level
 
@@ -123,6 +124,10 @@ class TypedMemoryOut(BaseModel):
     sequence_number: int | None = None
     score: float | None = None
     relevance_score: float | None = None
+    # Parity with MemoryOut: these were silently missing from the typed response.
+    content_flags: list[str] = []
+    trust_level: str = "internal"
+    integrity_verified: bool | None = None
 
     class Config:
         from_attributes = True
@@ -173,6 +178,9 @@ def _mem_to_typed_out(mem: Memory, score: float | None = None) -> TypedMemoryOut
         sequence_number=mem.sequence_number,
         score=score,
         relevance_score=compute_relevance_score(mem),
+        content_flags=mem.content_flags or [],
+        trust_level=mem.trust_level or "internal",
+        integrity_verified=getattr(mem, "integrity_verified", None),
     )
 
 
@@ -263,6 +271,14 @@ async def _create_typed_memory(
             signing_key=_settings.get_integrity_key(),
         )
 
+    taint, policy_verdict = verdict_to_taint(verdict, trust_level=trust_level)
+    provenance = ProvenanceInput(
+        origin_channel="typed_memory", origin_kind="agent",
+        producing_agent_id=agent_id, acting_agent_id=agent_id,
+        source_trajectory_id=source_trajectory_id,
+        taint=taint, policy_verdict=policy_verdict, policy_version=compute_policy_version(_settings),
+        admitted_trust_level=trust_level, admitted_scope=resolved_scope.value,
+    )
     mem = await MemoryRepository.add(
         db, project_id=project_id, content=content_to_store,
         embedding=embedding, user_id=user_id, agent_id=agent_id,
@@ -275,6 +291,7 @@ async def _create_typed_memory(
         integrity_hash=integrity_hash,
         content_flags=verdict.flags,
         trust_level=trust_level,
+        provenance=provenance,
     )
 
     await EventRepository.create_event(

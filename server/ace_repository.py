@@ -272,6 +272,7 @@ class ACERepository:
         trust_level: str = "internal",
         content_flags: list[str] | None = None,
         integrity_hash: str | None = None,
+        provenance=None,
     ) -> Memory:
         """
         Create a reflection memory.
@@ -281,7 +282,9 @@ class ACERepository:
 
         The caller (the router) is responsible for screening the content and resolving
         ``trust_level`` / ``integrity_hash`` first — this constructor persists whatever
-        provenance it is handed, same contract as ``MemoryRepository.add``.
+        provenance it is handed, same contract as ``MemoryRepository.add``. ``provenance`` is a
+        ProvenanceInput; this channel bypasses ``MemoryRepository.add`` so it records the
+        immutable origin row itself.
         """
         now = datetime.now(timezone.utc)
 
@@ -308,6 +311,13 @@ class ACERepository:
 
         with track_latency(OperationNames.MEMORY_REFLECTION):
             db.add(memory)
+            await db.flush()
+            # Provenance (W2a): this channel builds Memory directly, so it writes the origin row
+            # itself rather than through MemoryRepository.add.
+            from config import get_settings
+            from provenance import ProvenanceInput, build_provenance_row
+            prov = provenance or ProvenanceInput(origin_channel="ace_reflection", origin_kind="derived")
+            db.add(build_provenance_row(memory_id=memory.id, project_id=project_id, prov=prov, signing_key=get_settings().get_integrity_key()))
             await EventRepository.create_event(
                 db,
                 memory_id=memory.id,

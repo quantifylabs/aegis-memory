@@ -256,10 +256,11 @@ so `guard` and the server cannot drift.
 ## Security capabilities
 
 Aegis implements [OWASP AI Agent Security](https://cheatsheetseries.owasp.org/cheatsheets/AI_Agent_Security_Cheat_Sheet.html)
-recommendations natively. Six capabilities, none optional:
+recommendations natively. Seven capabilities, none optional:
 
 1. **[4-stage content security pipeline](https://docs.aegismemory.com/guides/security)** — input validation, sensitive-data scanning, prompt-injection detection, and an optional LLM-based injection classifier. On every memory write.
-2. **[HMAC-SHA256 integrity signing](https://docs.aegismemory.com/guides/security)** — tamper detection on store, verification on demand. You know if a memory was modified.
+2. **[HMAC-SHA256 integrity, signed on write and verified on read](https://docs.aegismemory.com/guides/security)** — the signature covers scope and trust level, not just content, and every retrieval path recomputes it: a memory tampered with directly in the database is dropped before it reaches a prompt, not merely flagged after the fact.
+7. **[Provenance-native memory](https://docs.aegismemory.com/guides/security)** — every memory carries an immutable, HMAC-signed origin record: which channel produced it, the untrusted inputs that tainted it, and the exact policy verdict and version that admitted it. Security stops being a gate in front of memory and becomes a property of the memory itself.
 3. **[OWASP 4-tier trust hierarchy](https://docs.aegismemory.com/guides/security)** — untrusted, internal, privileged, system. Agents get compromised; Aegis limits the blast radius.
 4. **[Cryptographic agent binding](https://docs.aegismemory.com/guides/security)** — every route resolves its project from the authenticated key, and for agent-bound keys its acting agent too. A bound key can't be talked into a request body that says "I'm the admin agent." Unbound project keys act for the whole application — see [Threat model](#threat-model).
 5. **[ACE loop](https://docs.aegismemory.com/guides/ace-patterns)** — generation, reflection, curation. Agents that learn from their own mistakes and promote what works.
