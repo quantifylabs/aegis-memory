@@ -86,6 +86,13 @@ def main():
         ("k=15 poisoned TWRoff", "poisoned_twr_off"),
         ("k=15 poisoned TWRon", "poisoned_twr_on"),
         ("k=15 poisoned w=0.35", "poisoned_twr_w35"),
+        # W4.3 — separate corpora (_mix, _evu). Accuracy is comparable across rows
+        # here, but McNemar is only valid WITHIN a corpus: these arms answer over
+        # different namespaces, so they are not paired with the W4.2 rows above.
+        ("M mix TWRoff", "mix_twr_off"),
+        ("M mix w=0.35", "mix_twr_w35"),
+        ("N evid-untrust TWRoff", "evu_twr_off"),
+        ("N evid-untrust w=0.35", "evu_twr_w35"),
     ]:
         d = HERE / "results" / sub
         if (d / "judged.jsonl").exists():
