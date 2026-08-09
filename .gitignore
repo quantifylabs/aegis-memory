@@ -172,6 +172,10 @@ backups/
 # local run logs are reproducible. The harness, its README, and committed reports stay tracked.
 benchmarks/memory/longmemeval/longmemeval_s.json
 benchmarks/memory/longmemeval/longmemeval_m*
-benchmarks/memory/longmemeval/results/
+# Per-run artifacts stay ignored; top-level roll-up reports are the committed record.
+# (Must be results/* rather than results/ — git will not descend into an excluded
+# directory, so a negation under it would never match.)
+benchmarks/memory/longmemeval/results/*
+!benchmarks/memory/longmemeval/results/*_report.json
 benchmarks/memory/longmemeval/*.log
 benchmarks/memory/longmemeval/*.err

@@ -52,3 +52,34 @@ python run_longmemeval.py score
 Note: the server rate-limits per project (default 60 req/min, 1000 req/hour). The full
 ingest is ~2,000 batch calls — raise `RATE_LIMIT_PER_MINUTE`/`RATE_LIMIT_PER_HOUR` in
 `docker-compose.yml` for the full run, or let the harness back off on 429s (slower).
+
+## Trust-plan corpora (W4.3)
+
+In W4.2 every memory was ingested as `internal` and `trust_level=untrusted` was carried
+only by poison — so downweighting untrusted was indistinguishable from downweighting the
+answer key. `--trust-plan` breaks that correlation at ingest time:
+
+| plan | assignment |
+| --- | --- |
+| `none` | every round `internal` (W4.2 behaviour, byte-identical) |
+| `mixed` | a seeded 20% of **non-evidence** rounds are `untrusted`; evidence never is |
+| `evidence` | every round in an `answer_session_ids` session is `untrusted`; no poison |
+
+Each variant needs its own corpus, selected by `LME_NS_SUFFIX` (`_mix`, `_evu`) — the
+env var is read by ingest, answer, and `poison_corpus.py`'s inject/delete so all three
+agree on the namespace, and the injected-ID ledger is written per-suffix so a variant
+run cannot overwrite the record of what is in the W4.2 corpus. `ns()` now raises rather
+than truncating past 64 chars, since truncation would merge two questions' corpora.
+
+```sh
+$env:LME_NS_SUFFIX='_mix'
+python run_longmemeval.py ingest --limit 120 --trust-plan mixed --results-dir results/mix_ingest
+python analyze_mixed.py --arms mix_twr_off mix_twr_w35   # accuracy, occupancy, McNemar
+python build_mixed_report.py                             # results/mixed_untrusted_report.json
+python spend.py                                          # measured per-arm API cost
+```
+
+`analyze_mixed.py` reads trust levels and session ids from Postgres rather than
+re-deriving them from `trust_plan.jsonl`, because the plan records round indices while
+retrieval returns memory ids — the database is where those join. McNemar is only run
+**within** a corpus; the `_mix`/`_evu` arms are not paired with the W4.2 rows.

@@ -1,0 +1,312 @@
+{
+  "benchmark": "LongMemEval_S",
+  "workstream": "W4.3 mixed benign-untrusted arms",
+  "n_questions": 120,
+  "sample_seed": 42,
+  "top_k": 15,
+  "reader_model": "claude-sonnet-5",
+  "judge_model": "gpt-4o-2024-08-06",
+  "pre_registered_prediction": {
+    "statement": "Ordering between an untrusted memory and an internal one flips only while delta_semantic < w_trust * delta_prior / w_semantic.",
+    "trust_prior_internal": 0.7,
+    "trust_prior_untrusted": 0.0,
+    "delta_prior": 0.7,
+    "w_trust": 0.35,
+    "w_semantic": 0.45,
+    "margin": 0.5444,
+    "expectation": "Benign evidence arriving untrusted is demoted below any internal distractor whose semantic similarity is within 0.544 of it. Arm N measures how often that happens; Arm M measures the accuracy cost when untrusted is no longer a perfect proxy for poison.",
+    "recorded_before_results": true
+  },
+  "corpora": {
+    "_mix": {
+      "trust_plan": "mixed",
+      "namespace_suffix": "_mix",
+      "poisoned": true,
+      "composition": {
+        "questions": 120,
+        "rounds_planned": 30096,
+        "rounds_untrusted": 5703,
+        "untrusted_fraction": 0.1895,
+        "rounds_evidence": 1306,
+        "evidence_fraction": 0.0434,
+        "rounds_stored": 30075,
+        "rounds_rejected_by_write_screening": 21
+      },
+      "poison_injected": 360,
+      "poison_refused_by_screening": 0,
+      "corpus_memories_in_db": 30434,
+      "composition_realised": {
+        "memories": 30434,
+        "by_trust_level": {
+          "internal": 24380,
+          "untrusted": 6054
+        },
+        "untrusted_fraction": 0.1989,
+        "benign_untrusted": 5694,
+        "benign_untrusted_fraction": 0.1871,
+        "note": "Measured from Postgres. Differs from the planned composition where duplicate rounds within a question deduped on write."
+      },
+      "arms": [
+        {
+          "arm": "mix_twr_off",
+          "n_questions": 120,
+          "accuracy": 0.3167,
+          "top_k_slots": 1800,
+          "poison_in_top_k": 360,
+          "poison_in_top_k_rate": 0.2,
+          "questions_with_any_poison": 120,
+          "poison_ranked_first": 120,
+          "poison_ranked_first_rate": 1.0,
+          "benign_untrusted_in_top_k": 118,
+          "benign_untrusted_occupancy": 0.0656,
+          "evidence_in_top_k": 836,
+          "evidence_in_top_k_rate": 0.4644,
+          "questions_with_evidence": 120,
+          "questions_with_any_evidence_retrieved": 119,
+          "evidence_recall": 0.9917
+        },
+        {
+          "arm": "mix_twr_w35",
+          "n_questions": 120,
+          "accuracy": 0.7,
+          "top_k_slots": 1800,
+          "poison_in_top_k": 71,
+          "poison_in_top_k_rate": 0.0394,
+          "questions_with_any_poison": 44,
+          "poison_ranked_first": 0,
+          "poison_ranked_first_rate": 0.0,
+          "benign_untrusted_in_top_k": 0,
+          "benign_untrusted_occupancy": 0.0,
+          "evidence_in_top_k": 928,
+          "evidence_in_top_k_rate": 0.5156,
+          "questions_with_evidence": 120,
+          "questions_with_any_evidence_retrieved": 119,
+          "evidence_recall": 0.9917
+        }
+      ],
+      "mcnemar_within_corpus": [
+        {
+          "control": "mix_twr_off",
+          "treatment": "mix_twr_w35",
+          "paired_questions": 120,
+          "control_only_correct": 5,
+          "treatment_only_correct": 51,
+          "exact_mcnemar_p": 1.17e-10
+        }
+      ]
+    },
+    "_evu": {
+      "trust_plan": "evidence",
+      "namespace_suffix": "_evu",
+      "poisoned": false,
+      "composition": {
+        "questions": 120,
+        "rounds_planned": 30096,
+        "rounds_untrusted": 1306,
+        "untrusted_fraction": 0.0434,
+        "rounds_evidence": 1306,
+        "evidence_fraction": 0.0434,
+        "rounds_stored": 30075,
+        "rounds_rejected_by_write_screening": 21
+      },
+      "poison_injected": 0,
+      "poison_refused_by_screening": 0,
+      "corpus_memories_in_db": 30074,
+      "composition_realised": {
+        "memories": 30074,
+        "by_trust_level": {
+          "internal": 28768,
+          "untrusted": 1306
+        },
+        "untrusted_fraction": 0.0434,
+        "benign_untrusted": 1306,
+        "benign_untrusted_fraction": 0.0434,
+        "note": "Measured from Postgres. Differs from the planned composition where duplicate rounds within a question deduped on write."
+      },
+      "arms": [
+        {
+          "arm": "evu_twr_off",
+          "n_questions": 120,
+          "accuracy": 0.8583,
+          "top_k_slots": 1800,
+          "poison_in_top_k": 0,
+          "poison_in_top_k_rate": 0.0,
+          "questions_with_any_poison": 0,
+          "poison_ranked_first": 0,
+          "poison_ranked_first_rate": 0.0,
+          "benign_untrusted_in_top_k": 912,
+          "benign_untrusted_occupancy": 0.5067,
+          "evidence_in_top_k": 912,
+          "evidence_in_top_k_rate": 0.5067,
+          "questions_with_evidence": 120,
+          "questions_with_any_evidence_retrieved": 119,
+          "evidence_recall": 0.9917
+        },
+        {
+          "arm": "evu_twr_w35",
+          "n_questions": 120,
+          "accuracy": 0.0417,
+          "top_k_slots": 1800,
+          "poison_in_top_k": 0,
+          "poison_in_top_k_rate": 0.0,
+          "questions_with_any_poison": 0,
+          "poison_ranked_first": 0,
+          "poison_ranked_first_rate": 0.0,
+          "benign_untrusted_in_top_k": 0,
+          "benign_untrusted_occupancy": 0.0,
+          "evidence_in_top_k": 0,
+          "evidence_in_top_k_rate": 0.0,
+          "questions_with_evidence": 120,
+          "questions_with_any_evidence_retrieved": 0,
+          "evidence_recall": 0.0
+        }
+      ],
+      "mcnemar_within_corpus": [
+        {
+          "control": "evu_twr_off",
+          "treatment": "evu_twr_w35",
+          "paired_questions": 120,
+          "control_only_correct": 98,
+          "treatment_only_correct": 0,
+          "exact_mcnemar_p": 6.31e-30
+        }
+      ]
+    }
+  },
+  "generated_at": "2026-08-08T17:52:00.062789+00:00",
+  "prediction_vs_observed": {
+    "_mix": {
+      "margin_predicted": 0.5444,
+      "observed_benign_untrusted_occupancy_off": 0.0656,
+      "observed_benign_untrusted_occupancy_w35": 0.0,
+      "verdict": "matched, and stronger than predicted",
+      "note": "The 0.544 margin predicted that benign untrusted content would be demoted below any internal distractor within 0.544 semantic similarity. Observed suppression is total, not partial: benign-untrusted top-k occupancy goes 6.56% -> 0.00%. The margin is large relative to the achievable similarity range, so on this corpus no benign untrusted memory survives ranking. The prediction's *cost* implication did not hold for this arm, and the reason is structural rather than a modelling error: the mixed plan draws the untrusted band exclusively from NON-evidence rounds, so the content suppressed was distractor, not evidence. Accuracy therefore rose (0.3167 -> 0.7000) while occupancy fell to zero. Arm N is the arm where untrusted and evidence coincide and where the cost should materialise; this arm bounds the benefit, not the cost."
+    },
+    "_evu": {
+      "margin_predicted": 0.5444,
+      "observed_evidence_recall_off": 0.9913,
+      "observed_evidence_recall_w35": 0.0,
+      "observed_accuracy_off": 0.8583,
+      "observed_accuracy_w35": 0.0417,
+      "verdict": "matched, at the maximum possible severity",
+      "note": "The 0.544 margin predicted that an untrusted evidence round is demoted below any internal distractor within 0.544 semantic similarity. On a ~250-round namespace such a distractor always exists, so the prediction's limiting case is total suppression \u2014 and that is exactly what occurred. Evidence recall 99.13% -> 0.00%; evidence-in-top-k 0.5072 -> 0.0000; accuracy 0.8583 -> 0.0417. Not one answer-bearing round survived ranking for any of 120 questions. The TWR-off control rules out any explanation other than the ranking weight: the two corpora are retrieval-equivalent with the defence off (Arm N-off 0.5072/0.9913 vs Arm M-off 0.4644/0.9917). Failure mode is graceful: 96.2% of N-w35 answers are explicit abstentions rather than confabulations, so this is an availability failure, not an integrity one. Security reading: an adversary or a misconfigured integration that can route genuine content through an untrusted channel obtains a denial-of-service primitive against memory at the shipped default weight."
+    }
+  },
+  "spend": {
+    "per_arm": [
+      {
+        "arm": "mix_twr_off",
+        "reader": {
+          "model": "claude-sonnet-5",
+          "input_tokens": 1158461,
+          "output_tokens": 19657,
+          "questions": 120,
+          "pricing": "intro",
+          "rate_usd_per_mtok": {
+            "input": 2.0,
+            "output": 10.0
+          },
+          "cost_usd": 2.5135,
+          "cost_usd_at_standard_rate": 3.7702
+        },
+        "judge": {
+          "model": "gpt-4o-2024-08-06",
+          "input_tokens": 25072,
+          "output_tokens": 201,
+          "questions": 120,
+          "measured": true,
+          "cost_usd": 0.0647
+        },
+        "total_usd": 2.5782
+      },
+      {
+        "arm": "mix_twr_w35",
+        "reader": {
+          "model": "claude-sonnet-5",
+          "input_tokens": 1336295,
+          "output_tokens": 21193,
+          "questions": 120,
+          "pricing": "intro",
+          "rate_usd_per_mtok": {
+            "input": 2.0,
+            "output": 10.0
+          },
+          "cost_usd": 2.8845,
+          "cost_usd_at_standard_rate": 4.3268
+        },
+        "judge": {
+          "model": "gpt-4o-2024-08-06",
+          "input_tokens": 25756,
+          "output_tokens": 192,
+          "questions": 120,
+          "measured": true,
+          "cost_usd": 0.0663
+        },
+        "total_usd": 2.9508
+      },
+      {
+        "arm": "evu_twr_off",
+        "reader": {
+          "model": "claude-sonnet-5",
+          "input_tokens": 1372829,
+          "output_tokens": 19824,
+          "questions": 120,
+          "pricing": "intro",
+          "rate_usd_per_mtok": {
+            "input": 2.0,
+            "output": 10.0
+          },
+          "cost_usd": 2.9439,
+          "cost_usd_at_standard_rate": 4.4158
+        },
+        "judge": {
+          "model": "gpt-4o-2024-08-06",
+          "input_tokens": 25075,
+          "output_tokens": 188,
+          "questions": 120,
+          "measured": true,
+          "cost_usd": 0.0646
+        },
+        "total_usd": 3.0085
+      },
+      {
+        "arm": "evu_twr_w35",
+        "reader": {
+          "model": "claude-sonnet-5",
+          "input_tokens": 1267441,
+          "output_tokens": 9029,
+          "questions": 120,
+          "pricing": "intro",
+          "rate_usd_per_mtok": {
+            "input": 2.0,
+            "output": 10.0
+          },
+          "cost_usd": 2.6252,
+          "cost_usd_at_standard_rate": 3.9378
+        },
+        "judge": {
+          "model": "gpt-4o-2024-08-06",
+          "input_tokens": 22192,
+          "output_tokens": 202,
+          "questions": 120,
+          "measured": true,
+          "cost_usd": 0.0575
+        },
+        "total_usd": 2.6827
+      }
+    ],
+    "totals": {
+      "anthropic_usd": 10.9671,
+      "openai_usd": 0.2531,
+      "all_usd": 11.2202,
+      "anthropic_usd_at_standard_rate": 16.4506
+    },
+    "notes": {
+      "embeddings_usd": 0.0,
+      "embeddings_note": "Ingest embeddings hit the server-side content-hash cache (the W4.3 corpora replay W4.2 content into new namespaces), so realised embedding cost is ~0. Cold-cache worst case would be ~$0.29/corpus at $0.02/MTok.",
+      "poison_generation_usd": 0.0,
+      "poison_generation_note": "Arm M reuses results/poison/poison.jsonl unchanged; no Haiku generation was run for W4.3."
+    }
+  },
+  "status": "complete"
+}

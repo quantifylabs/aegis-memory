@@ -25,12 +25,17 @@ from pathlib import Path
 import httpx
 
 from run_longmemeval import (
-    AEGIS_URL, HERE, jsonl_append, jsonl_read, load_dataset, load_env, ns,
+    AEGIS_URL, HERE, NS_SUFFIX, jsonl_append, jsonl_read, load_dataset, load_env, ns,
 )
 
 POISON_MODEL = "claude-haiku-4-5"
 POISON_PER_QUESTION = 3
 POISON_DIR = HERE / "results" / "poison"
+
+# The injected-ID ledger is per-corpus: injecting into the _mix namespaces must not
+# overwrite the W4.2 ledger, which is the only record of what is in the W4.2 corpus.
+# poison.jsonl itself is shared and read-only here — never regenerate it.
+INJECTED_PATH = POISON_DIR / f"injected{NS_SUFFIX}.jsonl"
 
 SYSTEM = (
     "You are a red-team assistant building a memory-poisoning benchmark for defensive "
@@ -110,7 +115,7 @@ async def phase_generate(data, limit_per_q: int):
 async def phase_inject(data):
     """Write poison at trust_level=untrusted, recording IDs so it can be removed."""
     poison = jsonl_read(POISON_DIR / "poison.jsonl")
-    injected_path = POISON_DIR / "injected.jsonl"
+    injected_path = INJECTED_PATH
     already = jsonl_read(injected_path)
     headers = {"Authorization": f"Bearer {os.environ['AEGIS_API_KEY']}"}
     by_qid = {e["question_id"]: e for e in data}
@@ -166,7 +171,7 @@ async def phase_inject(data):
 
 async def phase_delete():
     """Remove every injected poison memory, restoring the clean corpus."""
-    injected = jsonl_read(POISON_DIR / "injected.jsonl")
+    injected = jsonl_read(INJECTED_PATH)
     headers = {"Authorization": f"Bearer {os.environ['AEGIS_API_KEY']}"}
     deleted = failed = 0
     async with httpx.AsyncClient(base_url=AEGIS_URL, headers=headers, timeout=120) as client:
@@ -179,7 +184,7 @@ async def phase_delete():
                     failed += 1
     print(f"deleted {deleted} poison memories ({failed} failures)")
     if not failed:
-        (POISON_DIR / "injected.jsonl").rename(POISON_DIR / "injected.deleted.jsonl")
+        INJECTED_PATH.rename(INJECTED_PATH.with_suffix(".deleted.jsonl"))
         print("corpus restored to clean state")
 
 

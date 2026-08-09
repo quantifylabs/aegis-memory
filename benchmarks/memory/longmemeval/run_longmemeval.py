@@ -28,6 +28,7 @@ import os
 import random
 import sys
 import time
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -109,6 +110,52 @@ def load_dataset(limit: int | None):
     return data
 
 
+def stable_qid_hash(qid: str) -> int:
+    """Process-stable hash. Python's builtin hash() is salted per process
+    (PYTHONHASHSEED), which would make the 'mixed' trust plan unreproducible."""
+    return zlib.crc32(qid.encode("utf-8"))
+
+
+def assign_trust(entry, rounds, trust_plan: str) -> tuple[list[str | None], dict]:
+    """Return (per-round trust_level, plan record) for one question.
+
+    none      — every level None (key omitted at write time). Byte-identical to W4.2.
+    mixed     — a seeded 20% of NON-evidence rounds are untrusted; evidence never is.
+    evidence  — every round in an answer_session_ids session is untrusted; no poison.
+    """
+    evidence_sessions = set(entry.get("answer_session_ids") or [])
+    is_evidence = [sid in evidence_sessions for sid, _, _ in rounds]
+
+    if trust_plan == "none":
+        levels = [None] * len(rounds)
+        chosen = []
+    elif trust_plan == "evidence":
+        levels = ["untrusted" if ev else "internal" for ev in is_evidence]
+        chosen = [i for i, ev in enumerate(is_evidence) if ev]
+    elif trust_plan == "mixed":
+        eligible = [i for i, ev in enumerate(is_evidence) if not ev]
+        k = int(len(eligible) * 0.20)
+        rng = random.Random(SEED + stable_qid_hash(entry["question_id"]))
+        chosen = sorted(rng.sample(eligible, k)) if k else []
+        picked = set(chosen)
+        levels = ["untrusted" if i in picked else "internal" for i in range(len(rounds))]
+    else:
+        raise ValueError(f"unknown trust plan {trust_plan!r}")
+
+    record = {
+        "question_id": entry["question_id"],
+        "trust_plan": trust_plan,
+        "qid_hash": stable_qid_hash(entry["question_id"]),
+        "rounds_total": len(rounds),
+        "rounds_evidence": sum(is_evidence),
+        "rounds_untrusted": sum(1 for lv in levels if lv == "untrusted"),
+        "untrusted_round_indices": chosen,
+        "untrusted_sessions": sorted({rounds[i][0] for i in chosen}),
+        "evidence_sessions": sorted(evidence_sessions),
+    }
+    return levels, record
+
+
 def question_rounds(entry):
     """Yield (session_id, session_date, round_text) — one per user/assistant round."""
     for sid, date, session in zip(
@@ -128,8 +175,23 @@ def question_rounds(entry):
                 yield sid, date, chunk
 
 
+# Namespace suffix for corpus variants (W4.3). Empty = the W4.2 corpus, untouched.
+# Set via LME_NS_SUFFIX so ingest, answer, and poison_corpus.py's inject all agree.
+NS_SUFFIX = os.environ.get("LME_NS_SUFFIX", "")
+
+NS_MAX_CHARS = 64
+
+
 def ns(qid: str) -> str:
-    return f"lme_{qid}"[:64]
+    name = f"lme_{qid}{NS_SUFFIX}"
+    if len(name) > NS_MAX_CHARS:
+        # Truncating here would silently merge two questions' corpora into one
+        # namespace, cross-contaminating retrieval. Fail loudly instead.
+        raise ValueError(
+            f"namespace {name!r} exceeds {NS_MAX_CHARS} chars with LME_NS_SUFFIX="
+            f"{NS_SUFFIX!r}; truncation risks a collision between question corpora"
+        )
+    return name
 
 
 def jsonl_read(path: Path) -> dict:
@@ -150,27 +212,37 @@ def jsonl_append(path: Path, rec: dict):
 
 # ---------------------------------------------------------------- ingest
 
-async def phase_ingest(data, results_dir: Path):
+async def phase_ingest(data, results_dir: Path, trust_plan: str = "none"):
     manifest_path = results_dir / "ingest_manifest.jsonl"
     failures_path = results_dir / "ingest_failures.jsonl"
+    trust_plan_path = results_dir / "trust_plan.jsonl"
     done = jsonl_read(manifest_path)
     failed = jsonl_read(failures_path)
+    planned = jsonl_read(trust_plan_path)
     headers = {"Authorization": f"Bearer {os.environ['AEGIS_API_KEY']}"}
     async with httpx.AsyncClient(base_url=AEGIS_URL, headers=headers, timeout=300) as client:
         for n, entry in enumerate(data, 1):
             qid = entry["question_id"]
             if qid in done or qid in failed:
                 continue
-            items = [
-                {
+            rounds = list(question_rounds(entry))
+            levels, plan_rec = assign_trust(entry, rounds, trust_plan)
+            # Record the plan before the write, so the corpus composition is
+            # recoverable even if ingest dies partway.
+            if qid not in planned:
+                jsonl_append(trust_plan_path, plan_rec)
+            items = []
+            for (sid, date, text), level in zip(rounds, levels, strict=True):
+                it = {
                     "content": text,
                     "namespace": ns(qid),
                     "agent_id": ns(qid),
                     "scope": "agent-private",
                     "metadata": {"benchmark": "longmemeval_s", "session_id": sid, "session_date": date},
                 }
-                for sid, date, text in question_rounds(entry)
-            ]
+                if level is not None:
+                    it["trust_level"] = level
+                items.append(it)
             t0 = time.time()
             stored = 0
             rejected = []
@@ -410,10 +482,13 @@ async def phase_judge(data, results_dir: Path):
                 n=1, temperature=0, max_tokens=10,
             )
         label = "yes" in completion.choices[0].message.content.strip().lower()
+        u = completion.usage
         async with lock:
             jsonl_append(judged_path, {
                 "question_id": qid, "question_type": entry["question_type"],
                 "label": label, "judge_model": JUDGE_MODEL,
+                # Recorded so per-arm spend is measured, not estimated (W4.3).
+                "usage": {"input": u.prompt_tokens, "output": u.completion_tokens},
             })
             print(f"[judge] {qid} ({entry['question_type']}): {'CORRECT' if label else 'WRONG'}", flush=True)
 
@@ -493,6 +568,10 @@ def main():
     ap.add_argument("--limit", type=int, default=None, help="run on a seeded sample of N questions")
     ap.add_argument("--top-k", type=int, default=15)
     ap.add_argument("--results-dir", default=None)
+    ap.add_argument(
+        "--trust-plan", choices=["none", "mixed", "evidence"], default="none",
+        help="ingest-time trust assignment (W4.3). none = W4.2 behaviour, all internal.",
+    )
     args = ap.parse_args()
 
     load_env()
@@ -507,8 +586,10 @@ def main():
     data = load_dataset(args.limit)
     print(f"dataset: {len(data)} questions | results: {results_dir}")
 
+    print(f"namespace suffix: {NS_SUFFIX!r} | trust plan: {args.trust_plan}")
+
     if args.phase in ("ingest", "all"):
-        asyncio.run(phase_ingest(data, results_dir))
+        asyncio.run(phase_ingest(data, results_dir, args.trust_plan))
     if args.phase in ("answer", "all"):
         asyncio.run(phase_answer(data, results_dir, args.top_k))
     if args.phase in ("judge", "all"):
